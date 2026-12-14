@@ -1,0 +1,879 @@
+-- Whereabouts for KOReader: an offline world map of the places in the book.
+-- This file wires the core modules in whereabouts/ into KOReader: the main
+-- menu, gesture actions, the map, "Show on Map" in
+-- the dictionary popup and the highlight dialog, and the About screen.
+-- The place card, the settings and the scans live in the ui_* mixins installed at the end.
+-- Device-only (KOReader UI modules); the specs only check that it parses.
+
+local ButtonDialog = require("ui/widget/buttondialog")
+local ConfirmBox = require("ui/widget/confirmbox")
+local DataStorage = require("datastorage")
+local Dispatcher = require("dispatcher")
+local DocSettings = require("docsettings")
+local InfoMessage = require("ui/widget/infomessage")
+local LuaSettings = require("luasettings")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
+local util = require("util")
+local T = require("ffi/util").template
+local _ = require("gettext")
+
+local bookdata = require("whereabouts/bookdata")
+local bookstore = require("whereabouts/bookstore")
+local carry_over = require("whereabouts/carry_over")
+local chapters = require("whereabouts/chapters")
+local gazetteer = require("whereabouts/gazetteer")
+local ignorelist = require("whereabouts/ignorelist")
+local matcher = require("whereabouts/matcher")
+local pack = require("whereabouts/pack")
+local rank = require("whereabouts/rank")
+local tilesource = require("whereabouts/tilesource")
+local symbols = require("whereabouts/symbols")
+local viewmodel = require("whereabouts/viewmodel")
+
+-- What is saved goes by these names, and went by OLD_* before 0.7.0.
+local PACK_DIR, OLD_PACK_DIR = "/whereabouts_pack", "/historymap_pack"
+local SAVED_FILE, OLD_SAVED_FILE = "/whereabouts.lua", "/historymap.lua" -- the settings, and each book's places
+local LOOKUP_ZOOM = 6
+local PICK_MAX = 8
+
+local Whereabouts = WidgetContainer:extend{
+    name = "whereabouts",
+    is_doc_only = true,
+}
+
+function Whereabouts:init()
+    self.view = nil -- KOReader hands every plugin its own view; here it is the open map
+    local dir = DataStorage:getSettingsDir()
+    local file, carried = carry_over.file(dir .. OLD_SAVED_FILE, dir .. SAVED_FILE)
+    self.settings = LuaSettings:open(file)
+    if carried and not self.settings:readSetting("was_history_map") then
+        self.settings:saveSetting("was_history_map", true)
+        self.settings:flush()
+    end
+    self:onDispatcherRegisterActions()
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
+    end
+    self:registerLookupButtons()
+end
+
+function Whereabouts:onDispatcherRegisterActions()
+    -- These action IDs must never change: readers' saved gestures point at them.
+    Dispatcher:registerAction("whereabouts_open", {
+        category = "none",
+        event = "WhereaboutsOpen",
+        title = _("Whereabouts: Open Map"),
+        reader = true,
+    })
+    Dispatcher:registerAction("whereabouts_list", {
+        category = "none",
+        event = "WhereaboutsList",
+        title = _("Whereabouts: List of Places"),
+        reader = true,
+    })
+    -- Gestures set up before 0.7.0 point at these: kept only for readers who had it.
+    if not self.settings:readSetting("was_history_map") then return end
+    for id, event in pairs({ historymap_open = "WhereaboutsOpen", historymap_list = "WhereaboutsList",
+        historymap_here_now = "WhereaboutsOpen", historymap_journey = "WhereaboutsOpen" }) do
+        Dispatcher:registerAction(id, {
+            category = "none",
+            event = event,
+            title = event == "WhereaboutsList" and _("Whereabouts: List of Places (old gesture)")
+                or _("Whereabouts: Open Map (old gesture)"),
+            reader = true,
+        })
+    end
+end
+
+-- A menu entry that closes the menu, then runs action.
+local function entry(text, action)
+    return {
+        text = type(text) == "string" and text or nil,
+        text_func = type(text) == "function" and text or nil,
+        keep_menu_open = true,
+        callback = function(touchmenu)
+            touchmenu:closeMenu()
+            action()
+        end,
+    }
+end
+
+function Whereabouts:addToMainMenu(menu_items)
+    menu_items.whereabouts = {
+        text = _("Whereabouts"),
+        sorting_hint = "tools",
+        -- Built when opened: Needs review is there only when it has something in it.
+        sub_item_table_func = function() return self:menuItems() end,
+    }
+end
+
+function Whereabouts:menuItems()
+    return {
+        entry(_("Open Map"), function() self:onWhereaboutsOpen() end),
+        entry(_("List of Places"), function() self:onWhereaboutsList() end),
+        entry(function() return self:aiMenuText("book") end, function() self:aiMenuTap("book") end),
+        entry(function() return self:aiMenuText("chapter") end, function() self:aiMenuTap("chapter") end),
+        {
+            text = _("Spoiler Guard"),
+            help_text = _("Hides places that come up after the page you are on. Each book has its own setting."),
+            checked_func = function() return self:guardOn() end,
+            callback = function() self:setGuard(not self:guardOn()) end,
+        },
+        { text = _("Settings"), sub_item_table = self:settingsMenu() },
+        {
+            text = _("About"),
+            keep_menu_open = true,
+            callback = function() self:showAbout() end,
+        },
+    }
+end
+
+function Whereabouts:registerLookupButtons()
+    local dictionary = self.ui and self.ui.dictionary
+    if dictionary and dictionary.addToDictButtons then
+        dictionary:addToDictButtons{
+            -- Readers' saved popup layouts know the button by its id.
+            id = self.settings:readSetting("was_history_map") and "historymap_show" or "whereabouts_show",
+            menu_text = _("Show on Map"),
+            text = _("Show on Map"),
+            -- Not in Wikipedia popups: the word there is an article title.
+            show_func = function(dict_popup) return not dict_popup.is_wiki end,
+            callback = function(dict_popup)
+                local word = dict_popup.word
+                dict_popup:onClose()
+                if word then self:showOnMap(word) end
+            end,
+        }
+    end
+    local highlight = self.ui and self.ui.highlight
+    if highlight and highlight.addToHighlightDialog then
+        highlight:addToHighlightDialog("12_whereabouts_show", function(hl)
+            return {
+                text = _("Show on Map"),
+                callback = function()
+                    -- onClose clears the selection, so read the text first.
+                    local text = hl.selected_text and hl.selected_text.text
+                    hl:onClose()
+                    if text then self:showOnMap(text) end
+                end,
+            }
+        end)
+    end
+end
+
+-- State ------------------------------------------------------------------------
+
+local function info(text)
+    UIManager:show(InfoMessage:new{ text = text })
+end
+
+local function is_single_token(norm)
+    return not norm:find(" ", 1, true)
+end
+
+-- The spoiler guard is each book's own choice. A book without one follows the
+-- setting earlier versions had for all books; without that it is off.
+function Whereabouts:guardOn()
+    local own = self:getBook().guard
+    if type(own) == "boolean" then return own end
+    return self.settings:isTrue("spoiler_guard")
+end
+
+function Whereabouts:setGuard(on)
+    self:getBook().guard = on
+    self.book_dirty = true
+    self:saveBook()
+end
+
+-- Runs self[method](self, ...) and, if it raises, logs the traceback and
+-- tells the reader instead of crashing: a failing places.sqlite query (a
+-- damaged pack) gets the incompatible-pack message, anything else a generic one.
+function Whereabouts:guarded(method, ...)
+    local n, args = select("#", ...), { ... }
+    local err
+    local ok = xpcall(function()
+        return self[method](self, unpack(args, 1, n))
+    end, function(e)
+        err = e
+        return debug.traceback(tostring(e), 2)
+    end)
+    if ok then return end
+    logger.warn("Whereabouts:", method, "failed:", debug.traceback(tostring(err)))
+    if gazetteer.is_db_error(err) then
+        info(_(pack.MESSAGES.incompatible))
+    else
+        info(_("Whereabouts hit an error. Details are in crash.log."))
+    end
+end
+
+-- A damaged places.sqlite only fails when queried: probe it once.
+local function places_readable(P)
+    return pcall(function()
+        P.places_db:rows("SELECT 1 FROM names LIMIT 1")
+        P.places_db:rows("SELECT id FROM places_v LIMIT 1")
+    end)
+end
+
+function Whereabouts:packDir()
+    local dir = DataStorage:getDataDir()
+    local folder = carry_over.folder(dir .. OLD_PACK_DIR, dir .. PACK_DIR, "pack.lua")
+    if not self.map_run and not pack.version(folder) then self:mapDownload().recover() end
+    return folder
+end
+
+-- The open pack with its gazetteer, tile source and matcher, or nil (after
+-- telling the reader why).
+function Whereabouts:getPack()
+    if self.pack then return self.pack end
+    local P, code = pack.open(self:packDir())
+    if P and not places_readable(P) then
+        P:close()
+        P, code = nil, "incompatible"
+    end
+    if not P then
+        self:mapMenuTap(_(pack.MESSAGES[code]))
+        return nil
+    end
+    self.pack = P
+    self.gaz = gazetteer.new(P)
+    self.source = tilesource.new(P)
+    local L = self:ignoreSets()
+    self.ignore = L.ignore
+    -- Given names: ignored for single-word page matches only (scans).
+    self.given_names = L.given
+    self.matcher = matcher.new(self:matcherOpts(P, self.gaz))
+    return P
+end
+
+-- The built-in ignore words and given names with the reader's additions and
+-- un-ignores (global settings), as ignorelist.build returns them.
+function Whereabouts:ignoreSets()
+    return ignorelist.build(require("whereabouts/ignore_default"), require("whereabouts/names_default"),
+        self.settings:readSetting("ignore_added"), self.settings:readSetting("ignore_unignored"))
+end
+
+-- Options for matcher.new over pack P and its gazetteer G. Shared by getPack
+-- and the scan subprocess (which opens its own pack).
+function Whereabouts:matcherOpts(P, G)
+    return {
+        fold = P.fold,
+        lookup = function(n)
+            if is_single_token(n) then return #(G:lookup_loose(n)) > 0 end
+            return G:has(n)
+        end,
+        max_words = G:max_words(),
+        ignore = self.ignore or self:ignoreSets().ignore,
+        given = function(n) return (self.given_names or {})[n] == true end,
+    }
+end
+
+-- Gazetteer rows for a norm: exact; loose variants ("river liffey") only for
+-- a single word. Also returns true when the rows came from such a variant.
+-- G: the gazetteer to ask (default self.gaz).
+function Whereabouts:placesFor(norm, G)
+    G = G or self.gaz
+    local rows = G:lookup(norm)
+    if #rows == 0 and is_single_token(norm) then
+        local variant
+        rows, variant = G:lookup_loose(norm)
+        return rows, #rows > 0 and variant ~= norm
+    end
+    return rows, false
+end
+
+function Whereabouts:featuresFor(norm)
+    return self.gaz:lookup_features(norm)
+end
+
+function Whereabouts:chapters()
+    if not self.chap then self.chap = chapters.new(self.ui) end
+    return self.chap
+end
+
+function Whereabouts:bookFile()
+    local doc = self.ui and self.ui.document
+    local dir = DocSettings:getSidecarDir(doc and doc.file or "")
+    if dir == "" then return nil end
+    return dir, dir .. SAVED_FILE
+end
+
+function Whereabouts:getBook()
+    if self.book then return self.book end
+    local dir, file = self:bookFile()
+    if file then
+        file = carry_over.file(dir .. OLD_SAVED_FILE, file)
+        local D, problem, settings = bookstore.open(file)
+        self.book = D
+        if problem then
+            self:bookProblem(file, problem)
+        else
+            self.book_settings = settings
+        end
+    else
+        self.book = bookdata.new()
+    end
+    self.book_dirty = false
+    return self.book
+end
+
+-- The saved file could not be used. self.book_settings stays nil, so nothing
+-- is saved over it; the reader is told once, when the book opens.
+function Whereabouts:bookProblem(file, problem)
+    self.book_settings = nil
+    local copy = bookstore.keep_copy(file)
+    logger.warn("Whereabouts: cannot use", file, problem, "copy:", copy)
+    local text = _("Whereabouts could not read this book's saved places. The file has been left as it is, and changes you make now will not be saved.")
+    if copy then text = text .. "\n\n" .. T(_("A copy is kept in %1"), copy) end
+    UIManager:nextTick(function() info(text) end)
+end
+
+-- Book-data edits that mark it for saving.
+function Whereabouts:addMention(D, m)
+    local n = #D.mentions
+    bookdata.add_mention(D, m)
+    if #D.mentions ~= n then self.book_dirty = true end
+end
+
+function Whereabouts:addPlace(D, row)
+    local key = "g" .. row.id
+    if not D.places[key] then self.book_dirty = true end
+    return bookdata.add_place(D, row)
+end
+
+-- Writes the sidecar file, only when the book data changed.
+function Whereabouts:saveBook()
+    if not (self.book and self.book_settings and self.book_dirty) then return end
+    if self.pack then self.book.pack_version = self.pack.manifest.version end
+    local dir = self:bookFile()
+    if dir then util.makePath(dir) end
+    self.book_settings:saveSetting("data", self.book)
+    self.book_settings:flush()
+    self.book_dirty = false
+end
+
+-- Reading position for the spoiler guard, and whether it is real. When it
+-- cannot be determined (no chapter support, e.g. PDF, or an error) it fails
+-- closed to {ch = 0, off = 0} and returns false: callers must not record a
+-- mention at that position.
+function Whereabouts:currentPos()
+    local C = self:chapters()
+    if not C:supported() then return { ch = 0, off = 0 }, false end
+    local ok, pos = pcall(C.current_pos, C)
+    if ok and type(pos) == "table" then return pos, true end
+    logger.warn("Whereabouts: current_pos failed", pos)
+    return { ch = 0, off = 0 }, false
+end
+
+-- Where the reader is, for viewmodel: position (pos: one worked out already),
+-- spoiler guard and number of chapters.
+function Whereabouts:at(pos)
+    local C = self:chapters()
+    local ok, n = pcall(function() return C:supported() and C:count() or nil end)
+    return { pos = pos or (self:currentPos()), guard = self:guardOn(), chapters = ok and n or nil }
+end
+
+function Whereabouts:closePack()
+    if self.source then self.source:clear() end
+    if self.pack then self.pack:close() end
+    self.pack, self.gaz, self.source, self.matcher = nil, nil, nil, nil
+end
+
+function Whereabouts:onCloseDocument()
+    self:aiStop(self.ai) -- cancels its request; a late reply is thrown away
+    self:saveBook()
+    self:mapStop() -- what is downloaded is kept
+    self:closePack()
+    self.book, self.book_settings, self.book_dirty, self.chap = nil, nil, nil, nil
+end
+
+-- Map ----------------------------------------------------------------------------
+
+-- center nil: the map fits its pins. Only Show on Map passes a centre.
+-- opts: views, focus, home, fit_zoom, on_hold (see MapWidget) and view (becomes
+-- self.view, with the widget added). Returns the widget, or nil when it could not open.
+function Whereabouts:showMap(pins, center, zoom, title, opts)
+    opts = opts or {}
+    local MapWidget = require("whereabouts/mapwidget")
+    local widget
+    local ok, err = pcall(function()
+        widget = MapWidget:new{
+            source = self.source,
+            pins = pins,
+            center = center,
+            zoom = zoom,
+            title = title,
+            views = opts.views or nil,
+            focus = opts.focus or nil,
+            home = opts.home or nil,
+            fit_zoom = opts.fit_zoom or nil,
+            on_hold = opts.on_hold,
+            on_list = function() self:guarded("openList") end,
+            on_pin_tap = function(pin, others)
+                if others then self:choosePin(pin, others) else self:showPlaceCard(pin) end
+            end,
+            on_close = function()
+                if self.view and self.view.widget == widget then self.view = nil end
+            end,
+        }
+        UIManager:show(widget)
+    end)
+    if not ok then
+        logger.warn("Whereabouts: cannot show map", err)
+        info(_("Whereabouts could not open the map."))
+        return nil
+    end
+    self.view = opts.view or { kind = "lookup" }
+    self.view.widget = widget
+    return widget
+end
+
+-- A tap on pins too close together to tell apart: asks which one is meant.
+function Whereabouts:choosePin(pin, others)
+    local dialog
+    local buttons = {}
+    for i, p in ipairs({ pin, unpack(others) }) do
+        if i > PICK_MAX then break end
+        buttons[i] = { {
+            text = p.label == p.place.name and p.label or T("%1 (%2)", p.label, p.place.name),
+            align = "left",
+            callback = function()
+                UIManager:close(dialog)
+                self:showPlaceCard(p)
+            end,
+        } }
+    end
+    dialog = ButtonDialog:new{
+        title = #others < PICK_MAX and _("Places here") or _("Places here (zoom in to see more)"),
+        buttons = buttons,
+    }
+    UIManager:show(dialog)
+end
+
+function Whereabouts:onWhereaboutsOpen()
+    self:guarded("openMap")
+    return true
+end
+
+function Whereabouts:onWhereaboutsList()
+    self:guarded("openList")
+    return true
+end
+
+-- The book map: what Gemini confirmed and the places the reader chose. With
+-- nothing to show it is the plain world map.
+
+-- scope: the view to open on, see bookModel (nil: the page).
+function Whereabouts:openMap(scope)
+    if not self:getPack() then return end
+    local D, at = self:getBook(), self:at()
+    local view = { kind = "book", at = at, page = "", scope = scope }
+    if self:chapters():supported() then
+        local ok, text = pcall(self:chapters().page_text, self:chapters(), true)
+        if ok and type(text) == "string" then view.page = text end
+    end
+    local model = self:bookModel(D, view)
+    local widget = self:showMap(model.pins, nil, nil, model.title, {
+        views = model.views, focus = model.focus, home = model.home, fit_zoom = model.fit_zoom,
+        on_hold = function(lon, lat) self:guarded("addPlaceAt", lon, lat) end,
+        view = view,
+    })
+    if not widget or #model.pins > 0 then return end
+    if self.ai then
+        info(_("No places yet. They will appear here as the scan goes on."))
+        return
+    end
+    if at.guard and bookdata.list_changed(D, "ai", at.chapters) then
+        info(_("This book's chapter list has changed since its scan, so the spoiler guard is hiding those places. Scan again from the Whereabouts menu."))
+    elseif not self:chapters():supported() then
+        info(_("No places yet. Select a name in the text and choose Show on Map."))
+    elseif at.guard and viewmodel.book_map(D, { pos = at.pos, guard = false, chapters = at.chapters })[1] then
+        info(_("No places have come up by this page. They appear on the map as you read."))
+    else
+        info(_("No places yet. Choose Scan Book in the Whereabouts menu to find them."))
+    end
+end
+
+-- How many pages back to look for a place when the page names none.
+local PAGES_BACK = 10
+
+local SCOPES = { "page", "chapter", "book" }
+local VIEWS = { page = _("Page"), chapter = _("Chapter"), book = _("Book") }
+
+-- The last place named on the pages before this one, as a list of one mention
+-- (empty: none). story: the pins to choose from, if any. view.before keeps the texts.
+function Whereabouts:mentionedBefore(D, view, story)
+    local C = self:chapters()
+    if not C:supported() then return {} end
+    local wanted = {}
+    for _, pin in ipairs(story) do wanted[pin.place.key] = true end
+    view.before = view.before or {}
+    for n = 1, PAGES_BACK do
+        if view.before[n] == nil then
+            local ok, text = pcall(C.text_before, C, n)
+            view.before[n] = ok and text or false
+        end
+        if not view.before[n] then break end
+        local found = viewmodel.page_mentions(D, view.at, view.before[n])
+        for i = #found, 1, -1 do
+            if #story == 0 or wanted[found[i].key] then return { found[i] } end
+        end
+    end
+    return {}
+end
+
+-- Gives every pin its symbol. The offline map knows how big a town is.
+function Whereabouts:addSymbols(D, pins)
+    local ids = {}
+    for _, pin in ipairs(pins) do
+        if type(pin.place.id) == "number" then ids[#ids + 1] = pin.place.id end
+    end
+    local ok, rows = pcall(self.gaz.details, self.gaz, ids)
+    if not ok then
+        logger.warn("Whereabouts: no place details", rows)
+        rows = {}
+    end
+    for _, pin in ipairs(pins) do
+        pin.symbol = symbols.of(pin.place, rows[pin.place.id], D.ai and D.ai.capitals, pin.label)
+    end
+    return pins
+end
+
+-- What the map shows. It opens on the page being read: the places named there,
+-- or else the last one named before it. With neither it opens on the chapter,
+-- or else the whole book (view.scope says which).
+-- Its switch goes to the other views that have places. false: none, see
+-- MapWidget:update.
+function Whereabouts:bookModel(D, view)
+    local pins = self:addSymbols(D, viewmodel.book_map(D, view.at))
+    if #pins == 0 then
+        return { pins = pins, title = _("Book map"), views = false, focus = false, home = false, fit_zoom = false }
+    end
+    local chapter = viewmodel.chapter_mentions(D, view.at)
+    local in_chapter = viewmodel.pins_of(pins, chapter)
+    -- Where the chapter is set. A place named in passing may be a world away:
+    -- it gets its pin, but the map does not open on it.
+    local main, clear = viewmodel.main_area(in_chapter, chapter)
+    local story = clear and main or in_chapter
+    local page = viewmodel.page_mentions(D, view.at, view.page)
+    -- A page that names no place, or only one far from the story, also gets the
+    -- last place of the story named before it, and the map opens on that.
+    local earlier = false
+    if #page == 0 or clear and #viewmodel.pins_of(story, page) == 0 then
+        local before = self:mentionedBefore(D, view, story)
+        earlier = #before > 0
+        for _, m in ipairs(page) do before[#before + 1] = m end
+        page = before
+    end
+    local shown = { page = viewmodel.pins_of(pins, page), chapter = in_chapter, book = pins }
+    local scope = view.scope or "page"
+    if scope == "page" and #shown.page == 0 then scope = "chapter" end
+    if scope == "chapter" and #shown.chapter == 0 then scope = "book" end
+    view.scope = scope
+
+    local views = {}
+    for _, other in ipairs(SCOPES) do
+        views[#views + 1] = { text = VIEWS[other], current = other == scope, empty = #shown[other] == 0,
+            callback = function() self:guarded("switchScope", other) end }
+    end
+    local focus
+    if scope == "page" then
+        focus = clear and viewmodel.pins_of(story, page) or {}
+        if #focus == 0 then focus = viewmodel.main_area(shown.page, page) end
+        if focus and #focus == #shown.page then focus = nil end
+    elseif scope == "chapter" then
+        focus = main
+    end
+    local home = viewmodel.latest(D, view.at, focus or scope == "book" and story or shown[scope], page)
+        or viewmodel.latest(D, view.at, shown[scope], page)
+    return {
+        pins = shown[scope],
+        title = scope == "page" and earlier and _("Last place mentioned") or "",
+        views = views,
+        focus = focus or false,
+        home = home or false,
+        fit_zoom = scope == "page" and LOOKUP_ZOOM or false,
+    }
+end
+
+-- The map stays where it is, so the reader sees what else is around there.
+function Whereabouts:switchScope(scope)
+    local view = self.view
+    if not (view and view.kind == "book") then return end
+    view.scope = scope
+    self:refreshView()
+end
+
+-- Re-renders the open map from self.view, without rescanning the book.
+function Whereabouts:refreshView(refit)
+    self:refreshList()
+    local view = self.view
+    if not (view and view.widget) then return end
+    local D = self:getBook()
+    if view.kind == "book" then
+        local scope = view.scope
+        local model = self:bookModel(D, view)
+        -- A map opened before a scan found anything goes to its first places,
+        -- and one whose page or chapter has none left to the next view.
+        if #(view.widget.pins or {}) == 0 and #model.pins > 0 or view.scope ~= scope then refit = true end
+        view.widget:update{ pins = model.pins, title = model.title, views = model.views,
+            focus = model.focus, home = model.home, fit_zoom = model.fit_zoom, refit = refit }
+    elseif view.kind == "lookup" then
+        local pin = self:lookupPin(D, view.key, view.label, view.pos)
+        if pin then view.widget:update{ pins = self:addSymbols(D, { pin }), title = pin.place.name, refit = refit } end
+    end
+end
+
+-- Ranking ----------------------------------------------------------------------
+
+-- Copy of rows (the gazetteer caches its result tables), best first.
+local function ranked(rows, ctx)
+    local out = {}
+    for i, r in ipairs(rows) do out[i] = r end
+    return rank.sort(out, ctx)
+end
+
+function Whereabouts:bookContext(D, pos)
+    return rank.context(bookdata.places_of(D, bookdata.visible(D, pos, self:guardOn())))
+end
+
+-- Gazetteer rows ranked by the book's context at pos, best first (a copy).
+-- Confirmed places say best where the book is set; without any, guesses do.
+function Whereabouts:rankedRows(D, rows, pos)
+    local confirmed = bookdata.places_of(D, viewmodel.visible(D, self:at(pos)))
+    local ctx = #confirmed > 0 and rank.context(confirmed) or self:bookContext(D, pos)
+    return ranked(rows, ctx), ctx
+end
+
+-- Show on Map --------------------------------------------------------------------
+
+local function contains_word(haystack, needle)
+    return (" " .. haystack .. " "):find(" " .. needle .. " ", 1, true) ~= nil
+end
+
+-- Candidates for a selection's norm: the gazetteer first, then the names
+-- matched on this page that contain it as a whole word. Returns the rows and,
+-- per row, the page norm it came from (nil for a direct hit).
+function Whereabouts:candidates(norm)
+    local rows = self:placesFor(norm)
+    if #rows > 0 then return rows, {} end
+    -- "the Gila": the river, or else whatever goes by the name alone.
+    local bare = norm:match("^the (.+)$")
+    if bare then
+        rows = self:featuresFor(bare)
+        if #rows == 0 then rows = self:placesFor(bare) end
+        if #rows > 0 then return rows, {} end
+    end
+    local C = self:chapters()
+    if not C:supported() then return {}, {} end
+    local ok, text = pcall(C.page_text, C)
+    if not ok or type(text) ~= "string" then return {}, {} end
+    local out, from, seen = {}, {}, {}
+    for _, m in ipairs(self.matcher:find(text)) do
+        if contains_word(m.norm, norm) then
+            for _, r in ipairs(self:placesFor(m.norm)) do
+                if not seen[r.id] then
+                    seen[r.id] = true
+                    out[#out + 1] = r
+                    from[r] = m.norm
+                end
+            end
+        end
+    end
+    return out, from
+end
+
+function Whereabouts.pick_label(p)
+    local where = {}
+    for _, s in ipairs({ p.admin1, p.country_name }) do
+        if s and s ~= "" then where[#where + 1] = s end
+    end
+    local label = p.name or ""
+    if #where > 0 then label = label .. " — " .. table.concat(where, ", ") end
+    if p.kind and p.kind ~= "" then label = label .. " (" .. p.kind .. ")" end
+    return label
+end
+
+function Whereabouts:showOnMap(selection)
+    self:guarded("lookupSelection", selection)
+end
+
+function Whereabouts:lookupSelection(selection)
+    local P = self:getPack()
+    if not P then return end
+    local cleaned = matcher.clean_selection(selection)
+    local norm = P.fold.fold(cleaned)
+    if norm == "" then return end
+    local D = self:getBook()
+    local pos, pos_known = self:currentPos()
+
+    -- Opened directly: the reader chose the place before, or Gemini confirmed
+    -- one place for the name. Nothing is saved.
+    local key = bookdata.choice(D, norm) or viewmodel.ai_place(D, norm, self:at(pos))
+    if key then return self:openPlace(D, D.places[key], cleaned, pos) end
+
+    -- "Bangor, Maine": the words beside the name say which one.
+    local head, tail = cleaned:match("^(.-)%s*[,%(]%s*(.+)$")
+    local page
+    if head and P.fold.fold(head) ~= "" then
+        page = head .. ", " .. tail
+        cleaned, norm = head, P.fold.fold(head)
+    end
+    local rows, from = self:candidates(norm)
+    if #rows == 0 then
+        UIManager:show(ConfirmBox:new{
+            text = T(_("“%1” is not on the offline map. Search for it under another name?"), cleaned),
+            ok_text = _("Search…"),
+            ok_callback = function()
+                UIManager:nextTick(function()
+                    self:searchPlace(T(_("Where is “%1”?"), cleaned), "lookupSearched",
+                        { text = cleaned, norm = norm, pos = pos, pos_known = pos_known })
+                end)
+            end,
+        })
+        return
+    end
+    if not page and self:chapters():supported() then
+        local ok, text = pcall(self:chapters().page_text, self:chapters())
+        page = ok and type(text) == "string" and text or nil
+    end
+    -- Opened without asking, so it is not the reader's choice: nothing is saved
+    -- until they add it from its card.
+    local function open(row)
+        local place = {}
+        for k, v in pairs(row) do place[k] = v end
+        place.key = "g" .. row.id
+        self:openPlace(D, D.places[place.key] or place, cleaned, pos,
+            { row = row, text = cleaned, norm = norm, pos = pos, pos_known = pos_known })
+    end
+    local sure, likely = rank.named_region(rows, cleaned, page or "", P.fold.fold)
+    if sure and not from[sure] then
+        return open(sure)
+    end
+
+    local list, ctx = self:rankedRows(D, rows, pos)
+    if not from[list[1]] and not likely and rank.clear(list, ctx) then return open(list[1]) end
+    for i, r in ipairs(list) do
+        if likely and r.id == likely.id then table.insert(list, 1, table.remove(list, i)) break end
+    end
+    self:showPickList(cleaned, list, function(place)
+        self:guarded("placeChosen", D, place, cleaned, norm, pos, from[place], pos_known)
+    end, { text = _("Search…"), callback = function()
+        self:searchPlace(T(_("Where is “%1”?"), cleaned), "lookupSearched",
+            { text = cleaned, norm = norm, pos = pos, pos_known = pos_known })
+    end })
+end
+
+-- Adds the place Show on Map opened by itself (see lookupSelection).
+function Whereabouts:addFound(found)
+    self:placeChosen(self:getBook(), found.row, found.text, found.norm, found.pos, nil, found.pos_known)
+end
+
+-- The reader searched for the place of a word under another name. what: the
+-- word as looked up { text, norm, pos, pos_known }.
+function Whereabouts:lookupSearched(what, row)
+    self:placeChosen(self:getBook(), row, what.text, what.norm, what.pos, nil, what.pos_known)
+end
+
+-- "Which “name”?": the first PICK_MAX places of list (ranked rows), one per
+-- row. A tap closes the list, then calls on_choice(place). extra: an optional
+-- last row { text, callback }, called after the list closes.
+function Whereabouts:showPickList(name, list, on_choice, extra)
+    local dialog
+    local buttons = {}
+    for i = 1, math.min(PICK_MAX, #list) do
+        local place = list[i]
+        buttons[#buttons + 1] = { {
+            text = self.pick_label(place),
+            align = "left",
+            callback = function()
+                UIManager:close(dialog)
+                on_choice(place)
+            end,
+        } }
+    end
+    if extra then
+        buttons[#buttons + 1] = { {
+            text = extra.text,
+            align = "left",
+            callback = function()
+                UIManager:close(dialog)
+                extra.callback()
+            end,
+        } }
+    end
+    dialog = ButtonDialog:new{
+        title = T(_("Which “%1”?"), name),
+        buttons = buttons,
+    }
+    UIManager:show(dialog)
+end
+
+-- The reader picked place for a looked-up word: saves the choice and shows it.
+-- page_norm: the name matched on the page, when the place was found through
+-- it. pos_known: false when the reading position is unknown (PDF, or an
+-- error): the choice is kept, but no mention at a made-up position. source:
+-- the mention's source, "lookup" by default ("manual" for Add a place).
+function Whereabouts:placeChosen(D, place, cleaned, norm, pos, page_norm, pos_known, source)
+    local key = self:addPlace(D, place)
+    if page_norm and page_norm ~= norm then bookdata.confirm_name(D, page_norm, key) end
+    bookdata.confirm_name(D, norm, key)
+    self.book_dirty = true
+    if pos_known then
+        self:addMention(D, {
+            key = key, text = cleaned, norm = norm,
+            ch = pos.ch, off = pos.off, source = source or "lookup",
+        })
+    end
+    self:saveBook()
+    self:openPlace(D, D.places[key], cleaned, pos)
+end
+
+-- Shows one place on the map. Saves nothing.
+function Whereabouts:openPlace(D, place, cleaned, pos, found)
+    local pin = self:lookupPin(D, place.key, cleaned, pos) or { place = place, count = 0, label = cleaned }
+    self:showMap(self:addSymbols(D, { pin }), { lon = place.lon, lat = place.lat }, LOOKUP_ZOOM, place.name,
+        { view = { kind = "lookup", key = place.key, label = cleaned, pos = pos, found = found } })
+end
+
+-- The Show on Map pin for place key, with its count of visible mentions;
+-- nil when the place is gone.
+function Whereabouts:lookupPin(D, key, label, pos)
+    local p = D.places[key]
+    if not p then return nil end
+    local count = 0
+    for _, pin in ipairs(viewmodel.book_map(D, self:at(pos))) do
+        if pin.place == p then count = pin.count end
+    end
+    return { place = p, count = count, label = label }
+end
+
+-- About --------------------------------------------------------------------------
+
+function Whereabouts:pluginVersion()
+    local ok, meta = pcall(dofile, (self.path or ".") .. "/_meta.lua")
+    return ok and type(meta) == "table" and meta.version or "?"
+end
+
+function Whereabouts:showAbout()
+    local text = T(_("Whereabouts %1"), self:pluginVersion())
+    local P, code = self.pack, nil
+    if not P then P, code = pack.open(self:packDir()) end
+    if P then
+        text = text .. "\n" .. T(_("Map %1"), tostring(P.manifest.version))
+        if P.manifest.attribution then text = text .. "\n\n" .. P.manifest.attribution end
+        if P ~= self.pack then P:close() end
+    else
+        text = text .. "\n\n" .. _(pack.MESSAGES[code])
+    end
+    info(text)
+end
+
+require("whereabouts/ui_edits").install(Whereabouts)
+require("whereabouts/ui_list").install(Whereabouts)
+require("whereabouts/ui_settings").install(Whereabouts)
+require("whereabouts/ui_map").install(Whereabouts)
+require("whereabouts/ui_ai").install(Whereabouts)
+
+return Whereabouts
