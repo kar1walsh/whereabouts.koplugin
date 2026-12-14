@@ -1,0 +1,62 @@
+-- Opens a book's saved Whereabouts file without ever putting it at risk: a
+-- file that cannot be used is reported, and the caller saves nothing over it.
+local LuaSettings = require("luasettings")
+local bookdata = require("whereabouts/bookdata")
+
+local bookstore = {}
+
+local function read(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    return s
+end
+
+-- Returns the book data, a problem ("unreadable" or "unexpected", or nil) and
+-- the LuaSettings to save through. With an unreadable file the data is
+-- KOReader's own backup (.old) when that is good, else an empty book.
+function bookstore.open(path)
+    -- LuaSettings:open falls back to .old without saying so, and the next
+    -- save would then lose the broken file. So the file is read here first.
+    local settings, broken
+    local f = io.open(path, "rb")
+    if f then
+        f:close()
+        local ok, t = pcall(dofile, path)
+        if ok and type(t) == "table" then
+            settings = LuaSettings:extend{ file = path, data = t }
+        else
+            broken = true
+        end
+    end
+    settings = settings or LuaSettings:open(path)
+    if type(settings.data) ~= "table" then settings.data = {} end
+    local saved = settings:readSetting("data")
+    local D, problem = bookdata.migrate(saved)
+    if saved == nil and next(settings.data) ~= nil then problem = "unexpected" end
+    if broken then problem = "unreadable" end
+    return D, problem, settings
+end
+
+-- Keeps a copy of the file beside it and returns the copy's path (an earlier
+-- identical copy is reused), or nil when it could not be written.
+function bookstore.keep_copy(path)
+    local content = read(path)
+    if not content then return nil end
+    for i = 1, 100 do
+        local copy = path .. ".kept" .. i
+        local there = read(copy)
+        if there == content then return copy end
+        if not there then
+            local f = io.open(copy, "wb")
+            if not f then return nil end
+            local ok = f:write(content)
+            f:close()
+            return ok and read(copy) == content and copy or nil
+        end
+    end
+    return nil
+end
+
+return bookstore

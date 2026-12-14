@@ -1,0 +1,375 @@
+-- The place card and its actions (change place, mark as fictional or
+-- approximate, remove), and adding a place by holding the map. KOReader-facing:
+-- installed into Whereabouts by main.lua; device-only, so specs reach it
+-- through the stubbed flow spec.
+local ButtonDialog = require("ui/widget/buttondialog")
+local InfoMessage = require("ui/widget/infomessage")
+local InputDialog = require("ui/widget/inputdialog")
+local UIManager = require("ui/uimanager")
+local T = require("ffi/util").template
+local _ = require("gettext")
+local N_ = _.ngettext
+
+local bookdata = require("whereabouts/bookdata")
+local matcher = require("whereabouts/matcher")
+local viewmodel = require("whereabouts/viewmodel")
+
+
+local function info(text)
+    UIManager:show(InfoMessage:new{ text = text })
+end
+
+local function trimmed(s)
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function trimmed_lower(s)
+    return trimmed(s):lower()
+end
+
+-- The non-empty strings among ..., joined with sep (nil parts are skipped).
+local function join(sep, ...)
+    local out = {}
+    for i = 1, select("#", ...) do
+        local s = select(i, ...)
+        if s and s ~= "" then out[#out + 1] = s end
+    end
+    return table.concat(out, sep)
+end
+
+-- One button per row; each closes `dialog_ref()` first, then runs its action.
+local function rows_closing(dialog_ref, list)
+    local rows = {}
+    for i, b in ipairs(list) do
+        rows[i] = { {
+            text = b.text,
+            callback = function()
+                UIManager:close(dialog_ref())
+                if b.callback then b.callback() end
+            end,
+        } }
+    end
+    return rows
+end
+
+-- An InputDialog with Cancel and ok_text; on_ok(text) runs after it closes,
+-- unless the trimmed text is empty (the dialog then stays open). other: an
+-- optional middle button { text, on_ok } that works the same way.
+local function ask(title, ok_text, on_ok, other)
+    local dialog
+    local function answer(act)
+        return function()
+            local text = trimmed(dialog:getInputText())
+            if text == "" then return end
+            UIManager:close(dialog)
+            act(text)
+        end
+    end
+    local row = {
+        {
+            text = _("Cancel"),
+            id = "close",
+            callback = function() UIManager:close(dialog) end,
+        },
+        { text = ok_text, is_enter_default = true, callback = answer(on_ok) },
+    }
+    if other then table.insert(row, 2, { text = other.text, callback = answer(other.on_ok) }) end
+    dialog = InputDialog:new{ title = title, input = "", buttons = { row } }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+return {
+    install = function(Whereabouts)
+        -- Where a place is, without the name the book uses, and a note when that is
+        -- only approximate (or nil).
+        function Whereabouts:whereText(pin)
+            local place = pin.place
+            local where, seen = {}, { [trimmed_lower(pin.label)] = true }
+            for _i, s in ipairs({ place.name or "", place.admin1 or "", place.country_name or "" }) do
+                if s ~= "" and not seen[trimmed_lower(s)] then
+                    seen[trimmed_lower(s)] = true
+                    where[#where + 1] = s
+                end
+            end
+            local note
+            if place.fictional then
+                local anchor = place.anchor -- the anchor's name
+                note = anchor and anchor ~= "" and T(_("Fictional place, shown near %1"), anchor) or _("Fictional place")
+            elseif place.ai or place.approximate then
+                note = _("Approximate location")
+            end
+            return table.concat(where, ", "), note
+        end
+
+        -- What the card says: the name, where it is, a line when that is only
+        -- approximate, a quote, and how often and where first it is mentioned.
+        function Whereabouts:placeCardText(pin)
+            local place = pin.place
+            local where, note = self:whereText(pin)
+            local top = join("\n", trimmed(pin.label), where, note)
+            local view = self.view or {}
+            local at = view.at or self:at(view.pos)
+            local details = viewmodel.details(place.key, viewmodel.visible(self:getBook(), at))
+            local count = pin.count or 0
+            return join("\n\n", top, details.quote and "“" .. details.quote .. "”",
+                join(" · ", count > 0 and T(N_("Mentioned once", "Mentioned %1 times", count), count),
+                    details.ch and T(_("First in %1"), self:chapterName(details.ch))))
+        end
+
+        function Whereabouts:showPlaceCard(pin)
+            local card
+            local function button(text, fn)
+                return { text = text, callback = function()
+                    UIManager:close(card)
+                    if fn then fn() end
+                end }
+            end
+            local row = { button(_("Edit"), function() self:guarded("editPlace", pin) end), button(_("Close")) }
+            -- Show on Map opened it without adding it to the book.
+            local found = self.view and self.view.kind == "lookup" and self.view.key == pin.place.key and self.view.found
+            if found then
+                table.insert(row, 1, button(_("Add to Book"), function() self:guarded("addFound", found) end))
+            end
+            card = ButtonDialog:new{
+                title = self:placeCardText(pin),
+                title_align = "left",
+                buttons = { row },
+            }
+            UIManager:show(card)
+        end
+
+        function Whereabouts:editPlace(pin)
+            local box
+            box = ButtonDialog:new{
+                title = pin.label or pin.place.name,
+                buttons = rows_closing(function() return box end, {
+                    { text = _("Change Place"), callback = function() self:guarded("changePlace", pin) end },
+                    { text = _("Mark as Fictional…"), callback = function() self:guarded("markFictional", pin) end },
+                    { text = _("Remove from This Book"), callback = function() self:guarded("removePinPlace", pin) end },
+                    { text = _("Cancel") },
+                }),
+            }
+            UIManager:show(box)
+        end
+
+        -- After a hand edit of the place old_key (now new_key, or nil when
+        -- removed): saves, then refreshes the open map in place. A Show on
+        -- map view follows the place, or closes when it is gone.
+        function Whereabouts:editDone(old_key, new_key, refit)
+            self.book_dirty = true
+            self:saveBook()
+            local view = self.view
+            if view and view.kind == "lookup" and view.key == old_key then
+                if not new_key then
+                    UIManager:close(view.widget)
+                    self.view = nil
+                    return
+                end
+                view.key = new_key
+            end
+            self:refreshView(refit)
+        end
+
+        function Whereabouts:labelNorm(pin)
+            return self.pack.fold.fold(pin.label or pin.place.name or "")
+        end
+
+        -- The place's confirmed names: Gemini's, the reader's own, and the pin's
+        -- label. Not the offline guesses: the reader cannot see those here.
+        function Whereabouts:pinNorms(D, pin)
+            local key, seen, out = pin.place.key, {}, {}
+            local function add(n)
+                if n and n ~= "" and not seen[n] then
+                    seen[n] = true
+                    out[#out + 1] = n
+                end
+            end
+            for _i, m in ipairs(D.mentions) do
+                if m.key == key and bookdata.layer(m) == "ai" then add(m.norm) end
+            end
+            local chosen = {}
+            for n in pairs(D.edits.chosen) do
+                if D.edits.resolved[n] == key then chosen[#chosen + 1] = n end
+            end
+            table.sort(chosen)
+            for _i, n in ipairs(chosen) do add(n) end
+            if #out == 0 then add(self:labelNorm(pin)) end
+            return out
+        end
+
+        -- The norms of the place's mentions visible now (spoiler guard), in
+        -- first-mention order, then (with_label true, or when there are none)
+        -- the folded pin label: never a name from later in the book.
+        function Whereabouts:readNorms(D, pin, with_label)
+            local key = pin.place.key
+            local seen, out = {}, {}
+            local function add(n)
+                if n and n ~= "" and not seen[n] then
+                    seen[n] = true
+                    out[#out + 1] = n
+                end
+            end
+            for _i, m in ipairs(viewmodel.visible(D, self:at())) do
+                if m.key == key then add(m.norm) end
+            end
+            if with_label or #out == 0 then add(self:labelNorm(pin)) end
+            return out
+        end
+
+        -- The pin's names (pinNorms), and those of them that Gemini also
+        -- confirmed for another place (Paris, Texas and Paris, France): an
+        -- edit of this pin must leave the other one alone.
+        function Whereabouts:splitNorms(D, pin)
+            local own, shared = {}, {}
+            for _i, norm in ipairs(self:pinNorms(D, pin)) do
+                local list = bookdata.is_shared(D, norm, pin.place.key) and shared or own
+                list[#list + 1] = norm
+            end
+            return own, shared
+        end
+
+        -- Moves the pin's mentions and names to the place new_key.
+        function Whereabouts:repointPin(D, pin, new_key)
+            local old_key = pin.place.key
+            local own, shared = self:splitNorms(D, pin)
+            for _i, norm in ipairs(shared) do bookdata.redirect(D, norm, old_key, new_key) end
+            bookdata.repoint(D, old_key, new_key, own)
+            self:editDone(old_key, new_key, true)
+        end
+
+        -- An InputDialog titled `title` that searches the gazetteer and shows
+        -- the ranked rows as a pick list. A choice runs
+        -- self[method](self, arg, row, cleaned, norm), guarded.
+        function Whereabouts:searchPlace(title, method, arg)
+            ask(title, _("Search"), function(text)
+                self:guarded("searchResults", text, method, arg)
+            end)
+        end
+
+        function Whereabouts:searchResults(text, method, arg)
+            if not self:getPack() then return end
+            local cleaned = matcher.clean_selection(text)
+            local norm = self.pack.fold.fold(cleaned)
+            local rows = norm ~= "" and self:placesFor(norm) or {}
+            if #rows == 0 then
+                info(T(_("No place called “%1” in the map pack."), cleaned))
+                return
+            end
+            local list = self:rankedRows(self:getBook(), rows, self:currentPos())
+            self:showPickList(cleaned, list, function(row)
+                self:guarded(method, arg, row, cleaned, norm)
+            end)
+        end
+
+        -- Change place ---------------------------------------------------
+
+        function Whereabouts:changePlace(pin)
+            if not self:getPack() then return end
+            local D = self:getBook()
+            local key = pin.place.key
+            -- Candidates for the names read so far; the change itself moves
+            -- every name (pinNorms).
+            local rows, seen = {}, {}
+            for _i, norm in ipairs(self:readNorms(D, pin)) do
+                for _j, r in ipairs(self:placesFor(norm)) do
+                    local k = "g" .. r.id
+                    if k ~= key and not seen[k] then
+                        seen[k] = true
+                        rows[#rows + 1] = r
+                    end
+                end
+            end
+            local list = self:rankedRows(D, rows, self:currentPos())
+            self:showPickList(pin.label or pin.place.name, list, function(row)
+                self:guarded("changePlaceTo", pin, row)
+            end, {
+                text = _("Search…"),
+                callback = function()
+                    self:searchPlace(_("Search for a place"), "changePlaceTo", pin)
+                end,
+            })
+        end
+
+        function Whereabouts:changePlaceTo(pin, row)
+            local D = self:getBook()
+            self:repointPin(D, pin, self:addPlace(D, row))
+        end
+
+        -- Mark as fictional -----------------------------------------------
+
+        function Whereabouts:markFictional(pin)
+            if not self:getPack() then return end
+            local label = pin.label or pin.place.name
+            self:searchPlace(T(_("Place “%1” near…"), label), "placeNear", pin)
+        end
+
+        -- A fictional place named after the pin, a little east of anchor
+        -- (see bookdata.beside).
+        function Whereabouts:placeNear(pin, anchor)
+            local D = self:getBook()
+            local lat, lon = bookdata.beside(D, anchor)
+            local new_key = bookdata.add_custom_place(D, {
+                name = pin.label or pin.place.name,
+                lat = lat, lon = lon,
+                fictional = true, anchor = anchor.name,
+                country = anchor.country, country_name = anchor.country_name,
+                admin1 = anchor.admin1, kind = "fictional",
+            })
+            self:repointPin(D, pin, new_key)
+        end
+
+        -- Remove ------------------------------------------------------------
+
+        function Whereabouts:removePinPlace(pin)
+            if not self:getPack() then return end
+            local D = self:getBook()
+            local key = pin.place.key
+            local norms, shared = self:splitNorms(D, pin)
+            for _i, norm in ipairs(norms) do bookdata.remove_name(D, norm) end
+            for _i, norm in ipairs(shared) do bookdata.redirect(D, norm, key, nil) end
+            self:editDone(key, nil, false)
+        end
+
+        -- Add a place -------------------------------------------------------
+
+        -- The reading position, or nil after telling the reader (both Add
+        -- flows record a mention there).
+        function Whereabouts:knownPos()
+            local pos, pos_known = self:currentPos()
+            if pos_known then return pos end
+            info(_("Whereabouts works with EPUB books."))
+            return nil
+        end
+
+        function Whereabouts:addSearchedPlace(_unused, row, cleaned, norm)
+            local pos = self:knownPos()
+            if not pos then return end
+            self:placeChosen(self:getBook(), row, cleaned, norm, pos, nil, true, "manual")
+        end
+
+        function Whereabouts:addPlaceAt(lon, lat)
+            if not self:knownPos() then return end
+            if not self:getPack() then return end
+            ask(_("Name this place"), _("Add Here"), function(name)
+                self:guarded("addNamedPlace", name, lon, lat)
+            end, { text = _("Search…"), on_ok = function(name)
+                self:guarded("searchResults", name, "addSearchedPlace")
+            end })
+        end
+
+        function Whereabouts:addNamedPlace(name, lon, lat)
+            local pos = self:knownPos()
+            if not pos then return end
+            local D = self:getBook()
+            local norm = self.pack.fold.fold(name)
+            local key = bookdata.add_custom_place(D, { name = name, lat = lat, lon = lon, kind = "custom" })
+            if norm ~= "" then
+                bookdata.confirm_name(D, norm, key) -- a later scan maps the name here
+                self:addMention(D, { key = key, text = name, norm = norm,
+                    ch = pos.ch, off = pos.off, source = "manual" })
+            end
+            self:editDone(nil, key, false)
+        end
+    end,
+}

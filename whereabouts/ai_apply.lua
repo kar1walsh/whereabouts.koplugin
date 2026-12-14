@@ -1,0 +1,808 @@
+-- Checks Gemini's records against the text that was sent, finds each place's
+-- position, and saves the result as the book's AI layer. The reader's own
+-- choices and removals always win; offline guesses are never touched.
+-- Pure Lua 5.1.
+local bookdata = require("whereabouts/bookdata")
+local evidence = require("whereabouts/evidence")
+local fold = require("whereabouts/fold")
+local geo = require("whereabouts/geo")
+local names_in = require("whereabouts/names_in")
+local people = require("whereabouts/people")
+local rank = require("whereabouts/rank")
+
+local ai_apply = {}
+
+-- How far (km) Gemini's position may be from a database place that is the
+-- same one: the middle of a country or river is a matter of opinion.
+local NEAR = { country = 2000, region = 600, town = 50 }
+local NEAR_OTHER = 300
+-- A picked place this many times further off contradicts the position given.
+local CONTRADICTS = 4
+-- Rivers are stored as one point, often the mouth: a point on the same river
+-- may be this far (km) from it.
+local RIVER_LENGTH = 2000
+
+local COMMON
+local function common_words()
+    if not COMMON then
+        COMMON = {}
+        for _, w in ipairs(require("whereabouts/common_words")) do COMMON[w] = true end
+    end
+    return COMMON
+end
+
+-- The AI layer, made on first use: a book never scanned with AI has none.
+function ai_apply.layer(D)
+    local A = D.ai or {}
+    D.ai = A
+    for _, name in ipairs({ "done", "redo", "partial", "unresolved", "context", "lengths" }) do A[name] = A[name] or {} end
+    return A
+end
+
+local function has_word(haystack, needle)
+    return (" " .. haystack .. " "):find(" " .. needle .. " ", 1, true) ~= nil
+end
+
+local function near_limit(row)
+    if row.fcode == "PCLI" then return NEAR.country end
+    if row.fcode == "ADM1" then return NEAR.region end
+    return NEAR[row.kind] or NEAR_OTHER
+end
+
+local function distance(row, rec)
+    return geo.distance_km(row.lat, row.lon, rec.lat, rec.lon)
+end
+
+local function same_country(row, rec)
+    return (row.country or "") == "" or row.country == rec.country
+end
+
+-- A town across the border from the country given is another town (there are
+-- two Nogales, side by side). A river or range may run through both.
+local function wrong_side(row, rec)
+    return rec.country ~= nil and row.kind == "town" and not same_country(row, rec)
+end
+
+-- What to store of a database row. A country found under another of its names
+-- goes by its usual one ("Vietnam").
+local function plain(row)
+    local name = row.name
+    if row.fcode == "PCLI" and row.is_primary ~= 1 and (row.country_name or "") ~= "" then name = row.country_name end
+    return { id = row.id, name = name, lat = row.lat, lon = row.lon, country = row.country,
+        country_name = row.country_name, admin1 = row.admin1, kind = row.kind }
+end
+
+-- Whether a row can be the type of place Gemini says it means. Only clear
+-- clashes count: "site" and "other" say nothing.
+local AREA = { region = true, country = true }
+local NATURAL = { river = true, lake = true, mountain = true, pass = true }
+local function fits_type(row, rec)
+    local t, kind = rec.type, row.kind
+    if not t or t == "site" or t == "other" then return true end
+    if (t == "river") ~= (kind == "river") then return false end
+    if t == "town" then return not (AREA[kind] or NATURAL[kind]) end
+    -- A capital can be a district or a state of its own ("Washington, D.C.").
+    return kind ~= "town" or (AREA[t] and row.fcode == "PPLC") or false
+end
+
+-- The one database row that rec's country and position point to, or nil when
+-- they leave any doubt. A city's districts lie on the same spot and can answer
+-- to its name too ("Wien Stadt" for Vienna): there, the place whose usual name
+-- it is wins over one a little nearer.
+local function settle(rows, rec)
+    local best, best_km, n = nil, nil, 0
+    local usual, usual_km
+    for _, row in ipairs(rows) do
+        if not fits_type(row, rec) then
+            -- another kind of place with the same name
+        elseif rec.lat then
+            local km = distance(row, rec)
+            if km <= near_limit(row) and not wrong_side(row, rec) then
+                if not best_km or km < best_km then best, best_km = row, km end
+                if row.is_primary == 1 and km <= NEAR.town and (not usual_km or km < usual_km) then
+                    usual, usual_km = row, km
+                end
+            end
+        elseif rec.country and same_country(row, rec) then
+            best, n = row, n + 1
+        end
+    end
+    if not rec.lat and n ~= 1 then return nil end
+    if best and best.is_primary ~= 1 and usual then return usual end
+    return best
+end
+
+-- The name is the row's own, not just part of it: "brazos" is the Brazos
+-- River, though its Double Mountain Fork answers to the name too.
+local function own_name(row, norm, fold_name)
+    local n = fold_name(row.name or "")
+    return n == norm or n == norm .. " river" or n == "river " .. norm or n == norm .. " city"
+end
+
+-- The offered place Gemini picked. Second value: true when the pick does not
+-- fit the rest of the record, so nothing in it can be relied on.
+local function picked(rec, norm, ctx)
+    local options = ctx.options
+    local option = options[rec.pick]
+    if not option then return nil end
+    local row, fits = option.row, false
+    for n in pairs(option.norms) do
+        if has_word(n, norm) or has_word(norm, n) then fits = true end
+    end
+    fits = fits and fits_type(row, rec)
+    if rec.lat then
+        local km = distance(row, rec)
+        fits = fits and km <= (row.kind == "river" and RIVER_LENGTH or CONTRADICTS * near_limit(row))
+            and not wrong_side(row, rec)
+        -- Some way off, and another place offered for the name is nearer.
+        if fits and km > near_limit(row) then
+            for _, other in pairs(options) do
+                if other.norms[norm] and own_name(other.row, norm, ctx.fold) and fits_type(other.row, rec)
+                    and distance(other.row, rec) < km then fits = false end
+            end
+        end
+    else
+        -- Without a position the country must leave only this one.
+        fits = fits and rec.country ~= nil and same_country(row, rec)
+        for _, other in pairs(options) do
+            if other.row.id ~= row.id and other.norms[norm] and own_name(other.row, norm, ctx.fold)
+                and fits_type(other.row, rec) and same_country(other.row, rec) then fits = false end
+        end
+    end
+    if not fits then return nil, true end
+    return row
+end
+
+-- The real place a fictional one is near. The text names it, so it counts for more
+-- than the position, which Gemini may take from a namesake ("the Bramford" in New
+-- York, put at Bramford in England): then it is the book's own place of that name,
+-- or a well-known one.
+local function anchor_of(rec, ctx)
+    if not rec.anchor then return nil end
+    local names = { rec.anchor, rec.anchor:match("^(.-)%s*,") }
+    local at = { country = rec.country, lat = rec.lat, lon = rec.lon }
+    for _, name in ipairs(names) do
+        local row = settle(ctx.lookup(ctx.fold(name)), at)
+        if row then return row end
+    end
+    for _, name in ipairs(names) do
+        local norm = ctx.fold(name)
+        local one, best = ctx.settled.only[norm], nil
+        if one and one.place.id then return one.place end
+        for _, row in ipairs(ctx.lookup(norm)) do
+            -- "Near Boise" may well be a day's ride from it.
+            local near = rec.lat and rank.strong(row) and same_country(row, rec) and distance(row, rec) <= NEAR_OTHER
+            if row.is_primary == 1 and (near or rank.famous(row)) and (not best or (row.population or 0) > (best.population or 0)) then best = row end
+        end
+        if best then return best end
+    end
+end
+
+-- Where rec's place is: { row = database place, point = where on a river } or { ai = fields of an
+-- approximate place }, or nil when the record does not settle it, with
+-- "mismatch" when Gemini's pick is not what it says it means.
+local function locate(rec, norm, ctx)
+    if rec.fictional then
+        local anchor = anchor_of(rec, ctx)
+        if anchor and AREA[anchor.kind] then
+            -- Beside "Texas" would be the middle of Texas. A town may go where Gemini
+            -- puts it in the state; a street or a house would only be in the way there.
+            if rec.type ~= "town" or anchor.fcode ~= "ADM1" or not rec.lat or distance(anchor, rec) > NEAR.region then
+                return nil, "vague"
+            end
+            anchor = plain(anchor)
+            anchor.lat, anchor.lon = rec.lat, rec.lon
+        end
+        return anchor and { ai = { fictional = true, anchor_row = plain(anchor), type = rec.type } } or nil
+    end
+    local row, contradiction = picked(rec, norm, ctx)
+    if contradiction then return nil, "mismatch" end
+    if not row then
+        for _, name in ipairs({ rec.modern_name or rec.name, rec.name }) do
+            local n = ctx.fold(name)
+            row = row or settle(ctx.lookup(n), rec)
+            if rec.type == "river" then
+                row = row or settle(ctx.lookup(n .. " river"), rec) or settle(ctx.lookup("river " .. n), rec)
+            end
+        end
+    end
+    if row then
+        -- The database has one point for a river, often its mouth.
+        local point = row.kind == "river" and rec.lat and distance(row, rec) > NEAR.town
+            and { lat = rec.lat, lon = rec.lon } or nil
+        return { row = plain(row), point = point, full = row }
+    end
+    if rec.lat then
+        return { ai = { name = rec.modern_name, lat = rec.lat, lon = rec.lon, country = rec.country,
+            type = rec.type } }
+    end
+    return nil
+end
+
+-- The places already confirmed for the book, for judging the next ones:
+-- points, the countries they are in, and the names.
+local function settled_places(D)
+    -- only[norm]: { key, place } when the name is one place, false when several.
+    local out = { points = {}, countries = {}, norms = {}, seen = {}, only = {}, all = {} }
+    function out.add(key, place, norm)
+        out.norms[norm] = true
+        out.all[norm] = out.all[norm] or {}
+        out.all[norm][key] = place
+        local one = out.only[norm]
+        if one == nil then out.only[norm] = { key = key, place = place }
+        elseif one and one.key ~= key then out.only[norm] = false end
+        if out.seen[key] then return end
+        out.seen[key] = true
+        out.points[#out.points + 1] = place
+        if place.country then out.countries[place.country] = true end
+    end
+    for _, m in ipairs(D.mentions) do
+        local p = D.places[m.key]
+        if p and m.norm and bookdata.layer(m) == "ai" then out.add(m.key, p, m.norm) end
+    end
+    return out
+end
+
+-- With this many places confirmed, the book has a region of its own.
+local ENOUGH_PLACES = 5
+-- A place this near (km) to one of them belongs to it, whatever the country.
+local SAME_REGION = 600
+
+-- A little known place in a country the book has not been to: more likely a
+-- wrong match. Not when the passage names the country or state.
+-- Nor an island, a river or a region that Gemini names as one: it is towns that
+-- share their names with people and things.
+local WILD = { region = true, country = true, river = true, lake = true, mountain = true, island = true }
+local function far_away(place, quote, ctx, rec, norm)
+    local p = place.row or place.ai
+    if place.row and WILD[rec.type] and place.row.kind ~= "town" and not ctx.common[norm] then
+        -- By its own name, or one of several words: not "Sanka" for Saga in Japan.
+        local own = ctx.fold(place.row.name or "")
+        if norm:find(" ", 1, true) or has_word(own, norm) or ctx.fold(rec.modern_name or "") == own then return false end
+    end
+    local settled = ctx.settled
+    if not p.lat or #settled.points < ENOUGH_PLACES or not p.country or settled.countries[p.country] then return false end
+    if place.row and rank.famous(place.row) then return false end
+    for _, q in ipairs(settled.points) do
+        if geo.distance_km(p.lat, p.lon, q.lat, q.lon) <= SAME_REGION then return false end
+    end
+    local folded = ctx.fold(quote)
+    for _, region in ipairs({ p.country_name or "", p.admin1 or "" }) do
+        local norm = ctx.fold(region)
+        if norm ~= "" and norm ~= ctx.fold(p.name or "") and has_word(folded, norm) then return false end
+    end
+    return true
+end
+
+-- A town given this near (km) to one of the offline map is that town.
+local SAME_TOWN = 25
+-- A small town that only answers to the name ("Stone House" for Barnett),
+-- when Gemini did not say that is the town it means.
+local function other_name(rec, row, norm, ctx)
+    if not row or row.kind ~= "town" or rank.strong(row) then return false end
+    local own = ctx.fold(row.name or "")
+    -- Munich in a German book: "München" is its name there, and Gemini puts it there.
+    if (row.population or 0) >= rank.STRONG_MIN_POPULATION and rec.modern_name and rec.lat and ctx.fold(rec.modern_name) == norm
+        and geo.distance_km(rec.lat, rec.lon, row.lat, row.lon) <= SAME_TOWN then return false end
+    return not has_word(own, norm) and not has_word(norm, own)
+        and not (rec.modern_name and ctx.fold(rec.modern_name) == own)
+end
+
+-- "Nebraska" matched to Nebraska City, a small town: the state or country is meant.
+local function area_instead(full, norm, ctx)
+    if not full or full.kind ~= "town" or full.fcode == "PPLC" or rank.strong(full)
+        or ctx.fold(full.name or "") ~= norm .. " city" then return nil end
+    for _, row in ipairs(ctx.lookup(norm)) do
+        if (row.fcode == "ADM1" or row.fcode == "PCLI") and ctx.fold(row.name or "") == norm then return row end
+    end
+end
+
+-- Whether the passage has the name only inside a longer name Gemini also
+-- answered for, or that is on the map: "Dove" in "Lonesome Dove".
+local function inside_longer(folded, norm, answered)
+    for long in pairs(answered) do
+        if long ~= norm and has_word(long, norm) and has_word(folded, long) then
+            local rest = (" " .. folded .. " "):gsub(" " .. long:gsub("%p", "%%%0") .. " ", "  ")
+            if not has_word(rest, norm) then return true end
+        end
+    end
+    return false
+end
+
+-- The norm of a name as the offline scan would have it: "the Brazos" and
+-- "Brazos's" are "brazos".
+local function norm_of(name, fold_name)
+    local norm = fold_name(fold.strip_possessive(name))
+    return (norm:gsub("^the (.)", "%1"))
+end
+
+-- An answer without its passage, for a name that Gemini has placed elsewhere in
+-- the book, always in the same place: that place, with a passage from the text.
+local function known_place(rec, part, to, ctx)
+    local norm = norm_of(rec.name, ctx.fold)
+    local one = ctx.settled.only[norm]
+    if not one or type(one.key) ~= "string" then return nil end
+    for _, item in ipairs(to.items) do if item.norm == norm then return nil end end
+    local from = 1
+    while true do
+        local start, stop = part.text:find(rec.name, from, true)
+        if not start then return nil end
+        local around = part.text:sub(math.max(1, start - 1), start - 1) .. part.text:sub(stop + 1, stop + 1)
+        if not around:find("[A-Za-z0-9\128-\255]") and not people.doubt(part.text, start, stop, ctx, one.place) then
+            local quote, at = ctx.passage(part.text, start, stop)
+            return { norm = norm, text = rec.name, off = part.off + at, quote = quote, accepted = true,
+                place = one.place.id and { row = plain(one.place) } or { key = one.key } }
+        end
+        from = stop + 1
+    end
+end
+
+-- A name already placed in the book, and now a little
+-- beside it (the town "Tay Ninh", then its province): the same place, not a second pin.
+local SAME_SPOT = 100
+local function same_again(place, norm, ctx)
+    local p = place.row or place.ai
+    local had = ctx.settled.all[norm]
+    if not had or not p.lat or p.fictional or place.row and had["g" .. place.row.id] then return nil end
+    local best, best_km
+    for key, q in pairs(had) do
+        local km = type(key) == "string" and not q.fictional and q.country and q.country == p.country
+            and geo.distance_km(p.lat, p.lon, q.lat, q.lon)
+        if km and km <= SAME_SPOT and (not best_km or km < best_km) then best, best_km = key, km end
+    end
+    if not best then return nil end
+    return had[best].id and { row = plain(had[best]) } or { key = best }
+end
+
+-- "Pines" for Wayward Pines: the whole name of an invented place, when the passage
+-- has it and Gemini gives it, or the book has it from before. Changes rec.
+local function whole_name(rec, ctx)
+    if rec.verdict ~= "accept" or not rec.fictional or not rec.quote then return end
+    local norm, quote = norm_of(rec.name, ctx.fold), ctx.fold(rec.quote)
+    if norm == "" then return end
+    local function longer(name)
+        local long = name and ctx.fold(name) or ""
+        return long ~= norm and has_word(long, norm) and has_word(quote, long)
+    end
+    if longer(rec.modern_name) then rec.name = rec.modern_name return end
+    for _, one in pairs(ctx.settled.only) do
+        if one and one.place.fictional and longer(one.place.name) then rec.name = one.place.name return end
+    end
+end
+
+-- Checks one record against its part of the text. Returns an item to save,
+-- or nil and the reason when the text does not support it.
+local function check(rec, part, ctx)
+    local norm = norm_of(rec.name, ctx.fold)
+    if norm == "" or not rec.quote then return nil, "no_quote" end
+    local quote, stop, start = evidence.find(part.text, rec.quote)
+    if not quote then return nil, "quote_not_in_text" end
+    local folded = ctx.fold(quote)
+    -- The passage must hold the name, and say something about it.
+    if not has_word(folded, norm) then return nil, "name_not_in_quote" end
+    if not folded:find("%S+ %S+ %S+") then return nil, "quote_too_short" end
+    local item = { norm = norm, text = rec.name, off = part.off + stop, quote = quote }
+    if rec.verdict ~= "accept" then
+        if people.in_passage(part.text, rec.name, start, stop, ctx) == "person" then item.why = "person" end
+        return item
+    end
+    local place, why = locate(rec, norm, ctx)
+    local full = place and place.full
+    if place then place.full = nil end
+    -- A place of the database may well be named inside another's name.
+    if not full and (inside_longer(folded, norm, ctx.answered) or inside_longer(folded, norm, ctx.settled.norms)) then return nil, "part_of_name" end
+    local area = area_instead(full, norm, ctx)
+    if area then place, full = { row = plain(area) }, area end
+    local doubt = not (place and place.ai and place.ai.fictional)
+        and people.in_passage(part.text, rec.name, start, stop, ctx, place and place.row, rec.type)
+    if not doubt and place and not ctx.chosen(norm) then
+        if place.ai and place.ai.fictional then
+            -- "Clara's orchard": nothing more than a character's name.
+            if ctx.characters[norm] then doubt = people.unsupported(part.text, rec.name, ctx, nil, rec.type, false, true) end
+        elseif other_name(rec, full, norm, ctx) then doubt = "mismatch"
+        elseif far_away({ row = full, ai = place.ai }, quote, ctx, rec, norm) then doubt = "far"
+        else
+            doubt = people.unsupported(part.text, rec.name, ctx, full, rec.type, ctx.settled.norms[norm], ctx.characters[norm])
+        end
+    end
+    if doubt then
+        item.why = doubt
+        if doubt == "alone" then item.place = place end
+    else
+        place = place and same_again(place, norm, ctx) or place
+        item.accepted, item.place, item.why = true, place, why
+        if place and place.key then return item end
+        if place and place.row then ctx.settled.add("g" .. place.row.id, place.row, norm)
+        elseif place and place.ai.lat then ctx.settled.add(place.ai, place.ai, norm) end
+    end
+    return item
+end
+
+-- An approximate place: the one already made for this name or under the same
+-- modern name ("the Walls" and "Adobe Walls"), or a new one.
+local function ai_place(D, item)
+    local fields = item.place.ai
+    local anchor = fields.anchor_row
+    for key, p in pairs(D.places) do
+        local same = p.norm == item.norm
+            or (not anchor and fields.name ~= nil and (p.name or ""):lower() == fields.name:lower())
+        if p.ai and same and p.fictional == (anchor ~= nil) then
+            -- An ocean is one place, wherever in it the position given is.
+            if not anchor and ((p.name or "") .. (fields.name or "")):lower():find("ocean", 1, true) then return key end
+            -- The anchor may change from chapter to chapter; the place does not.
+            if anchor and geo.distance_km(p.lat, p.lon, anchor.lat, anchor.lon) <= NEAR.region then return key end
+            if not anchor and geo.distance_km(p.lat, p.lon, fields.lat, fields.lon) <= NEAR.town then return key end
+        end
+    end
+    local A = ai_apply.layer(D)
+    A.next_place = (A.next_place or 0) + 1
+    local key = "a" .. A.next_place
+    local place = { key = key, norm = item.norm, ai = true, approximate = true, fictional = anchor ~= nil,
+        type = fields.type }
+    if anchor then
+        place.name, place.kind, place.anchor = item.text, "fictional", anchor.name
+        place.lat, place.lon = bookdata.beside(D, anchor)
+        place.country, place.country_name, place.admin1 = anchor.country, anchor.country_name, anchor.admin1
+    else
+        place.name, place.kind = fields.name or item.text, "approximate"
+        place.lat, place.lon, place.country = fields.lat, fields.lon, fields.country
+    end
+    D.places[key] = place
+    return key
+end
+
+-- Puts a river's pin where the story first meets it. pos: { ch, off } of this
+-- mention. again[key]: the pin's point came from the chapter being replaced.
+-- A pin the reader marked (exact or approximate) stays where it is.
+local function place_on_river(D, key, point, pos, again)
+    local p = D.places[key]
+    local at = p.river_at
+    if (at and not p.approximate) or (p.approximate and not at) then return end
+    if at and not again[key] and not bookdata.before(pos, at) then return end
+    p.lat, p.lon, p.approximate, p.river_at, again[key] = point.lat, point.lon, true, pos, nil
+end
+
+-- Puts a finished chapter's items in place of its earlier AI results.
+-- ignored: names the reader ignores in all books.
+local function save_chapter(D, ch, items, summary, ignored)
+    local A = ai_apply.layer(D)
+    local found = {}
+    for _, item in ipairs(items) do
+        if item.accepted then found[item.norm] = true end
+    end
+    local keep = {}
+    for _, m in ipairs(D.mentions) do
+        -- A place the reader corrected stays, even if this time Gemini missed it.
+        local corrected = bookdata.choice(D, m.norm) or (D.edits.split or {})[m.norm]
+        if bookdata.layer(m) ~= "ai" or m.ch ~= ch
+            or (corrected and not found[m.norm]) then keep[#keep + 1] = m end
+    end
+    D.mentions = keep
+    local again = {}
+    for key, p in pairs(D.places) do
+        if p.river_at and p.river_at.ch == ch then again[key] = true end
+    end
+    local unresolved, listed = {}, {}
+    for _, item in ipairs(items) do
+        local norm = item.norm
+        local choice = bookdata.choice(D, norm)
+        if not bookdata.is_removed(D, norm) and (choice or not (ignored[norm] or ignored["the " .. norm])) then
+            local key = choice
+            if item.accepted and not key and item.place then
+                if item.place.key then key = D.places[item.place.key] and item.place.key or nil
+                else key = item.place.row and bookdata.add_place(D, item.place.row) or ai_place(D, item) end
+                if item.place.point then place_on_river(D, key, item.place.point, { ch = ch, off = item.off }, again) end
+                if key then key = bookdata.redirected(D, norm, key) end
+            end
+            if key == false then
+                summary.removed = (summary.removed or 0) + 1
+            elseif item.accepted and key then
+                bookdata.add_mention(D, { key = key, text = item.text, norm = norm, ch = ch, off = item.off,
+                    source = "ai", quote = item.quote, times = item.times })
+                summary.places = summary.places + 1
+            elseif not listed[norm] and not choice and (item.accepted or not found[norm]) then
+                listed[norm] = true
+                unresolved[#unresolved + 1] = { name = item.text, norm = norm, quote = item.quote, off = item.off,
+                    why = item.why }
+            end
+        end
+    end
+    summary.unresolved = summary.unresolved + #unresolved
+    A.unresolved[ch] = unresolved[1] and unresolved or nil
+    A.done[ch], A.redo[ch], A.partial[ch] = true, nil, nil
+    -- Approximate places nothing refers to any more.
+    local used = {}
+    for _, m in ipairs(D.mentions) do used[m.key] = true end
+    for _, key in pairs(D.edits.resolved) do used[key] = true end
+    for _, to in pairs(D.edits.split or {}) do
+        for from, key in pairs(to) do used[from], used[key] = true, true end
+    end
+    for key, p in pairs(D.places) do
+        if p.ai and not used[key] then D.places[key] = nil end
+    end
+end
+
+-- Whether a listed name is so well known as a place that it should not vanish
+-- because Gemini skipped or rejected it: a country or state, or a city of
+-- 100,000 or more that the text goes to or is in. A rejected name always needs
+-- such a word before it.
+local function well_known(c, at, rejected, ctx)
+    if ctx.common[c.norm] or ctx.given[c.norm] then return nil end
+    for _, row in ipairs(c.options) do
+        local area = row.fcode == "PCLI" or row.fcode == "ADM1"
+        if row.is_primary == 1 and rank.strong(row) and (at.cue or (area and not rejected))
+            and ctx.fold(row.name or "") == c.norm then return row end
+    end
+end
+
+-- The words round bytes a..b of text on one line, and where they end.
+local function passage(text, a, b)
+    local from, to = math.max(1, a - 80), math.min(#text, b + 40)
+    local before, after = text:sub(from, a - 1), text:sub(b + 1, to)
+    if from > 1 then before = before:match("^[^ \t-\r]*[ \t-\r]+(.*)$") or "" end
+    if to < #text then after = after:match("^(.*)[ \t-\r]+[^ \t-\r]*$") or "" end
+    before = before:match("([^\r\n]*)$")
+    after = after:match("^([^\r\n]*)")
+    return ((before .. text:sub(a, b) .. after):gsub("\194\160", " "):gsub("[ \t-\r]+", " ")), b + #after
+end
+
+-- Review entries for the well-known places Gemini skipped or rejected in a
+-- part of a chapter. rejected: { [norm] = true }.
+local function overlooked(part, items, rejected, ctx)
+    local out = {}
+    for _, c in ipairs(ctx.candidates or {}) do
+        local at = c.at[part.ch]
+        local row = at and well_known(c, at, rejected[c.norm], ctx)
+        if row and not people.doubt(part.text, at.start, at.stop, ctx, row) then
+            -- Not when a longer name there has an answer ("Washington, D.C.").
+            local around = ctx.fold(part.text:sub(math.max(1, at.start - 30), at.stop + 30))
+            local answered = false
+            for _, item in ipairs(items) do
+                answered = answered or item.norm == c.norm or (has_word(item.norm, c.norm) and has_word(around, item.norm))
+            end
+            if not answered then
+                local quote, stop = passage(part.text, at.start, at.stop)
+                out[#out + 1] = { norm = c.norm, text = c.text, off = part.off + stop, quote = quote,
+                    why = rejected[c.norm] and "rejected" or "skipped" }
+            end
+        end
+    end
+    return out
+end
+
+-- What became of Gemini's answers for a chapter, kept until that chapter is
+-- scanned again (names and reasons, no text): answers the text did not
+-- support, names it rejected, and listed names it left out. Each is one
+-- string, which a Kindle saves faster than a list.
+ai_apply.MAX_REPORT = 40
+-- Listed names without any answer before a chapter counts as unanswered.
+ai_apply.MIN_LISTED = 5
+local function report(D, part, to, candidates)
+    local A = ai_apply.layer(D)
+    A.report = type(A.report) == "table" and A.report or {}
+    local old = (part.part or 1) > 1 and A.report[part.ch] or {}
+    local r = {}
+    A.report[part.ch] = r
+    local function keep(name, list)
+        local text = table.concat(list, ", ", 1, math.min(#list, ai_apply.MAX_REPORT))
+        local earlier = type(old[name]) == "string" and old[name] or ""
+        r[name] = earlier .. ((earlier ~= "" and text ~= "") and ", " or "") .. text
+    end
+    local silent = {}
+    for _, c in ipairs(candidates or {}) do
+        local found = not c.chs[part.ch]
+        for norm in pairs(to.answered) do found = found or has_word(norm, c.norm) or has_word(c.norm, norm) end
+        if not found then silent[#silent + 1] = c.text end
+    end
+    keep("dropped", to.dropped)
+    keep("rejected", to.rejected)
+    keep("silent", silent)
+end
+
+-- Whether a reply that breaks off has answered every name listed for the one
+-- chapter it is about: Gemini was then only repeating itself.
+function ai_apply.covers(reply, ch, candidates, fold_text)
+    local answered, listed = {}, 0
+    for _, rec in ipairs(reply.records) do answered[norm_of(rec.name, fold_text)] = true end
+    for _, c in ipairs(candidates or {}) do
+        if c.chs[ch] then
+            local found = answered[c.norm]
+            for norm in pairs(found and {} or answered) do found = found or has_word(norm, c.norm) end
+            if not found then return false end
+            listed = listed + 1
+        end
+    end
+    return listed > 0
+end
+
+-- Checks a parsed reply and saves it. ctx: parts, the texts sent ({ ch, text,
+-- off = bytes of the chapter before it, part, parts }); options, from
+-- ai_prompt.candidates; lookup(norm), database rows; fold(text); n_chapters; ignored,
+-- { [norm] = true } for the names the reader ignores in all books; candidates,
+-- the list from ai_prompt.candidates (optional); given, known first names, and
+-- common, everyday words (both { [norm] = true }, optional);
+-- step, called between records so a long check can give the screen back (it
+-- may raise to stop: nothing has been saved by then).
+-- A long chapter is saved only when its last part is in; until then its
+-- checked records wait in D.ai.partial.
+-- A chapter with several listed names and not one answer is not saved: it
+-- stays to be scanned, with what it had before.
+-- Returns { places, unresolved, unsupported, unanswered (chapters) }, or nil and "chapters_changed"
+-- (the results belong to another chapter list) or "out_of_order".
+function ai_apply.receive(D, reply, ctx)
+    ctx.given, ctx.common = ctx.given or {}, ctx.common or common_words()
+    local A = ai_apply.layer(D)
+    if A.chapters and A.chapters ~= ctx.n_chapters then return nil, "chapters_changed" end
+    local by_ch = {}
+    for _, part in ipairs(ctx.parts) do
+        local waiting = A.partial[part.ch]
+        if (part.part or 1) > 1 and not (waiting and waiting.parts == part.parts
+            and waiting.parts_done == part.part - 1) then
+            return nil, "out_of_order"
+        end
+        by_ch[part.ch] = { part = part, items = {}, answered = {}, dropped = {}, rejected = {}, rejected_norms = {}, counted = {}, all = {} }
+    end
+    local summary = { places = 0, unresolved = 0, unsupported = reply.dropped or 0, unanswered = 0 }
+    ctx.settled, ctx.passage = settled_places(D), passage
+    local no_quote = {}
+    ctx.chosen = function(norm) return bookdata.choice(D, norm) end
+    -- Names that speak and act in the book, from this and earlier chapters.
+    ctx.characters = {}
+    local signs = {}
+    for norm, n in pairs(A.characters or {}) do signs[norm] = n end
+    for _, rec in ipairs(reply.records) do
+        whole_name(rec, ctx)
+        local to, norm = by_ch[rec.ch], norm_of(rec.name, ctx.fold)
+        -- A chapter scanned again was counted the first time.
+        local again = (A.done[rec.ch] or A.redo[rec.ch]) and signs[norm] ~= nil
+        if to and not again and not to.counted[norm] and (signs[norm] or 0) < bookdata.MIN_SIGNS then
+            if ctx.step then ctx.step() end
+            to.counted[norm] = true
+            local n = people.signs(to.part.text, fold.strip_possessive(rec.name), ctx)
+            if n > 0 then signs[norm] = (signs[norm] or 0) + n end
+        end
+    end
+    for norm, n in pairs(signs) do ctx.characters[norm] = n >= bookdata.MIN_SIGNS or nil end
+    -- All rejections first: they tell on shorter names ("Aus Frank" on "Aus").
+    for _, rec in ipairs(reply.records) do
+        local to = by_ch[rec.ch]
+        if to and rec.verdict == "reject" then to.rejected_norms[norm_of(rec.name, ctx.fold)] = true end
+        if to then to.all[norm_of(rec.name, ctx.fold)] = true end
+    end
+    for _, rec in ipairs(reply.records) do
+        if ctx.step then ctx.step() end
+        local to = by_ch[rec.ch]
+        if to then to.answered[norm_of(rec.name, ctx.fold)] = true end
+        if to and rec.verdict == "reject" then
+            if not to.rejected[rec.name] then to.rejected[#to.rejected + 1] = rec.name end
+            to.rejected[rec.name] = true
+        elseif to then
+            ctx.rejected, ctx.answered = to.rejected_norms, to.all
+            local item, why = check(rec, to.part, ctx)
+            if item then
+                to.items[#to.items + 1] = item
+            elseif why == "no_quote" or why == "quote_not_in_text" then
+                no_quote[#no_quote + 1] = { rec = rec, why = why }
+            else
+                summary.unsupported = summary.unsupported + 1
+                to.dropped[#to.dropped + 1] = rec.name .. " (" .. why .. ")"
+            end
+        end
+    end
+    -- Last, so that the rest of the reply can vouch for them.
+    for _, e in ipairs(no_quote) do
+        if ctx.step then ctx.step() end
+        local rec = e.rec
+        local to = by_ch[rec.ch]
+        local item = known_place(rec, to.part, to, ctx)
+        if item then
+            to.items[#to.items + 1] = item
+        else
+            summary.unsupported = summary.unsupported + 1
+            to.dropped[#to.dropped + 1] = rec.name .. " (" .. e.why .. ")"
+        end
+    end
+    for _, to in pairs(by_ch) do
+        if ctx.step then ctx.step() end
+        for _, item in ipairs(overlooked(to.part, to.items, to.rejected_norms, ctx)) do to.items[#to.items + 1] = item end
+    end
+    -- A town with nothing to show for it in one chapter, but plainly a place in another.
+    for _, to in pairs(by_ch) do
+        for _, item in ipairs(to.items) do
+            if item.why == "alone" then
+                if ctx.settled.norms[item.norm] then item.accepted, item.why = true, nil else item.place = nil end
+            end
+        end
+    end
+    -- Gemini quotes a name once or twice a chapter. How often the text really
+    -- has it goes with the first of its passages.
+    for _, to in pairs(by_ch) do
+        if ctx.step then ctx.step() end
+        local first, names = {}, {}
+        for _, item in ipairs(to.items) do
+            local name = item.accepted and names_in.one_spaced(item.text)
+            if name and #name > 1 and not first[name] then
+                first[name], names[#names + 1] = item, name
+                item.times = 0
+            elseif name and first[name] then
+                first[name].more = (first[name].more or 0) + 1 -- counted as one each below
+            end
+        end
+        for _, hit in ipairs(names_in.find(names_in.one_spaced(to.part.text), names)) do
+            first[hit.name].times = first[hit.name].times + 1
+        end
+        for _, item in pairs(first) do
+            item.times, item.more = math.max(1, item.times - (item.more or 0)), nil
+        end
+    end
+    -- Everything is checked: from here on nothing yields or fails half way.
+    A.chapters = ctx.n_chapters
+    A.characters = signs
+    for _, name in ipairs({ "setting", "period" }) do
+        A.context[name] = reply.book[name] or A.context[name]
+    end
+    local function unanswered(part)
+        if next(by_ch[part.ch].answered) then return false end
+        local listed = 0
+        for _, c in ipairs(ctx.candidates or {}) do
+            if c.chs[part.ch] then listed = listed + 1 end
+        end
+        return listed >= ai_apply.MIN_LISTED
+    end
+    for _, part in ipairs(ctx.parts) do
+        local items = by_ch[part.ch].items
+        -- A long chapter waits for its last part; one part without answers is enough.
+        local skip = unanswered(part) or ((part.part or 1) > 1 and A.partial[part.ch].unanswered) or false
+        report(D, part, by_ch[part.ch], ctx.candidates)
+        if (part.part or 1) > 1 then
+            local all = {}
+            for _, list in ipairs({ A.partial[part.ch].items, items }) do
+                for _, item in ipairs(list) do all[#all + 1] = item end
+            end
+            items = all
+        end
+        if (part.part or 1) < (part.parts or 1) then
+            A.partial[part.ch] = { parts = part.parts, parts_done = part.part or 1, items = items, unanswered = skip or nil }
+        elseif skip then
+            summary.unanswered = summary.unanswered + 1
+            A.partial[part.ch] = nil
+        else
+            save_chapter(D, part.ch, items, summary, ctx.ignored or {})
+        end
+    end
+    return summary
+end
+
+-- What is established so far, for the next prompt: setting, period
+-- and the confirmed places, most mentioned first.
+-- Offline guesses and unconfirmed lookups are not part of it.
+function ai_apply.context(D)
+    local A = D.ai or {}
+    local places = {}
+    local function count(map, id, value)
+        map[id] = map[id] or { id = id, value = value, n = 0 }
+        map[id].n = map[id].n + 1
+    end
+    for _, m in ipairs(D.mentions) do
+        local chosen = m.norm and bookdata.choice(D, m.norm) == m.key
+        local p = D.places[m.key]
+        if p and (bookdata.layer(m) == "ai" or chosen) then
+            count(places, m.key, { name = p.name, label = m.text, lat = p.lat, lon = p.lon,
+                country = p.country, fictional = p.fictional, anchor = p.anchor })
+        end
+    end
+    local function ordered(map)
+        local list, out = {}, {}
+        for _, e in pairs(map) do list[#list + 1] = e end
+        table.sort(list, function(a, b)
+            if a.n ~= b.n then return a.n > b.n end
+            return a.id < b.id
+        end)
+        for i, e in ipairs(list) do out[i] = e.value end
+        return out
+    end
+    return { setting = A.context and A.context.setting, period = A.context and A.context.period,
+        placed = ordered(places) }
+end
+
+return ai_apply

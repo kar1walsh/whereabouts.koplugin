@@ -1,0 +1,379 @@
+-- One background Gemini request: a single curl call that runs on its own.
+-- check() tests the key, start() sends a prompt, poll() checks for the result, cancel() stops it.
+-- The API key goes only into a short-lived curl config file, never onto a
+-- command line. Certificate checks stay on (never -k). No retries, no fallback.
+
+local json = require("json")
+local logger = require("logger")
+
+local M = {}
+-- Over twice the longest useful reply seen. Gemini can get stuck repeating
+-- itself, and this is where it is stopped.
+M.MAX_OUTPUT = 32768
+
+local STATUS_MARKER = "__WHEREABOUTS_HTTP__"
+local MISSING_KEY = "The Gemini API key is missing. Add it in Whereabouts \226\134\146 Settings."
+local NO_CURL = "curl was not found on this device. Nothing was sent."
+local UNREADABLE = "Google's answer could not be read."
+local NO_TEXT_SENT = " None of the book's text was sent."
+local CHECK_SECONDS = 30
+-- A model asked to think sends nothing until it is done, and has taken 163 seconds.
+local SECONDS, THINKING_SECONDS = 180, 420
+
+local job_counter = 0
+
+local function trim(s)
+    if type(s) ~= "string" then return "" end
+    return (s:gsub("^%s*(.-)%s*$", "%1"))
+end
+
+local function shell_quote(value)
+    value = tostring(value or "")
+    return "'" .. value:gsub("'", "'\\''") .. "'"
+end
+
+local function curl_config_quote(value)
+    value = tostring(value or "")
+    value = value:gsub("\\", "\\\\"):gsub('"', '\\"')
+    value = value:gsub("[\r\n]", "")
+    return '"' .. value .. '"'
+end
+
+local function write_file(path, content)
+    local f, err = io.open(path, "wb")
+    if not f then return nil, tostring(err) end
+    local ok, werr = f:write(content)
+    f:close()
+    if not ok then return nil, tostring(werr) end
+    return true
+end
+
+local function read_file(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local s = f:read("*a") or ""
+    f:close()
+    return s
+end
+
+local function find_curl()
+    -- Local lookup only. No network traffic.
+    local ok, pipe = pcall(io.popen, "command -v curl 2>/dev/null", "r")
+    if not ok or not pipe then return nil end
+    local path = trim(pipe:read("*l") or "")
+    pcall(function() pipe:close() end)
+    if path == "" then return nil end
+    return path
+end
+
+local function default_dir()
+    local DataStorage = require("datastorage")
+    return DataStorage:getDataDir() .. "/cache/whereabouts"
+end
+
+local function job_files(job)
+    return { job.cfg, job.body, job.resp, job.status, job.err, job.pid, job.done, job.stop }
+end
+
+-- Delete every file of the job (the config with the key included) and its folder.
+local function clean_up(job)
+    for _, path in ipairs(job_files(job)) do
+        pcall(os.remove, path)
+    end
+    pcall(os.remove, job.folder)
+end
+
+local function decode_json(text)
+    if type(text) ~= "string" or text == "" then return nil end
+    if text:sub(1, 3) == "\239\187\191" then text = text:sub(4) end
+    local ok, value = pcall(json.decode, text)
+    if ok and type(value) == "table" then return value end
+    return nil
+end
+
+-- The first sentence of what Google says, without web addresses.
+local function brief(message)
+    message = trim(type(message) == "string" and message or ""):match("^[^\r\n]*")
+    message = message:match("^(.-[%.!%?])%s") or message
+    return message:find("://", 1, true) and "" or message
+end
+
+-- Why curl got no answer at all. sent: book text went out with the request.
+local function connection_error(exit_code, stderr_text, sent)
+    local text
+    if exit_code == 5 or exit_code == 6 or exit_code == 7 then
+        text = "Google could not be reached. Check the Wi-Fi."
+    elseif exit_code == 28 then -- curl ran out of time
+        text = sent and "Gemini took too long to answer." or "Google took too long to answer. Check the Wi-Fi."
+    elseif exit_code == 35 or exit_code == 60 then
+        text = "The connection to Google is not secure, so nothing was sent. Check the date and time of this device,"
+            .. " and whether the Wi-Fi asks you to sign in."
+    else
+        text = "The connection to Google was lost."
+    end
+    return text, "curl exit code " .. tostring(exit_code) .. " " .. stderr_text
+end
+
+-- What went wrong, in plain words. Google's own go to the log (see detail).
+local function api_error_text(body, code)
+    local data = decode_json(body)
+    local message = brief(data and type(data.error) == "table" and data.error.message)
+    local text
+    if code == 429 then
+        return "This key has reached Google's limit for now. Wait a few minutes, or until tomorrow if it is the daily limit."
+    elseif code == 401 or code == 403 then
+        text = "Google did not accept this Gemini API key (HTTP " .. code .. ")."
+    elseif code == 404 then
+        text = "Google does not know this Gemini model (HTTP 404). Check it under Settings \226\134\146 Gemini."
+    elseif code and code >= 500 and code <= 599 then
+        return "Google's service has a problem (HTTP " .. code .. "). Try again later."
+    else
+        text = "Google refused the request (HTTP " .. tostring(code or "unknown") .. ")."
+    end
+    return trim(text .. " " .. message)
+end
+
+-- Visible text of a GenerateContent reply: skips thought parts, keeps part order.
+local function extract_text(response)
+    local pieces, finish_reason, finish_message = {}, nil, nil
+    if type(response.candidates) == "table" then
+        for _, candidate in ipairs(response.candidates) do
+            if type(candidate) == "table" then
+                finish_reason = candidate.finishReason or finish_reason
+                finish_message = candidate.finishMessage or finish_message
+                local content = candidate.content
+                if type(content) == "table" and type(content.parts) == "table" then
+                    for _, part in ipairs(content.parts) do
+                        if type(part) == "table" and part.thought ~= true
+                                and type(part.text) == "string" and part.text ~= "" then
+                            pieces[#pieces + 1] = part.text
+                        end
+                    end
+                end
+            end
+            if #pieces > 0 then break end
+        end
+    end
+    return trim(table.concat(pieces)), finish_reason, finish_message
+end
+
+local function text_result(response)
+    local text, finish_reason = extract_text(response)
+    if text == "" then
+        local block = type(response.promptFeedback) == "table" and response.promptFeedback.blockReason
+        local reason = block or finish_reason
+        if reason and reason ~= "STOP" and reason ~= "MAX_TOKENS" then
+            -- refused: the same text would be refused again.
+            return { ok = false, refused = true, detail = tostring(reason), error = "Gemini refused to read this part of the book." }
+        end
+        return { ok = false, detail = tostring(reason), error = "Gemini's answer was empty." }
+    end
+    return { ok = true, text = text, partial = (finish_reason ~= nil and finish_reason ~= "STOP") }
+end
+
+-- The same for a key check, which has no text to report on.
+local function check_result(code, body, exit_code, stderr_text)
+    local data = decode_json(body)
+    if code == 200 and data then return { ok = true } end
+    if not code then
+        local text, detail = connection_error(exit_code, stderr_text, false)
+        return { ok = false, error = text, detail = detail }
+    end
+    local text
+    if code == 200 then
+        text = UNREADABLE .. " Check whether the Wi-Fi asks you to sign in." .. NO_TEXT_SENT
+    elseif code == 400 or code == 401 or code == 403 then
+        text = "Google did not accept the Gemini API key (HTTP " .. code .. "). Enter it again under Settings"
+            .. " \226\134\146 Gemini; pasting avoids typing mistakes." .. NO_TEXT_SENT
+        if code == 403 and data and type(data.error) == "table" then text = trim(text .. " " .. brief(data.error.message)) end
+    else
+        text = api_error_text(body, code)
+    end
+    return { ok = false, error = text, detail = body:sub(1, 500), http_status = code }
+end
+
+-- Turns the finished job's files into the poll result.
+local function read_result(job, exit_code)
+    local body = read_file(job.resp) or ""
+    local status_text = read_file(job.status) or ""
+    local code = tonumber(status_text:match(STATUS_MARKER .. "(%d%d%d)"))
+    if code == 0 then code = nil end
+    local stderr_text = trim(read_file(job.err) or "")
+
+    if job.check then return check_result(code, body, exit_code, stderr_text) end
+    if not code then
+        -- The connection ended before an HTTP status. A readable body is kept as partial.
+        local parsed = decode_json(body)
+        if parsed then
+            local res = text_result(parsed)
+            if res.ok then
+                res.partial = true
+                return res
+            end
+        end
+        local text, detail = connection_error(exit_code, stderr_text, true)
+        return { ok = false, error = text, detail = detail }
+    end
+    if code ~= 200 then
+        return { ok = false, error = api_error_text(body, code), detail = body:sub(1, 500), http_status = code }
+    end
+    local response = decode_json(body)
+    if not response or response.error then
+        return { ok = false, http_status = 200, error = UNREADABLE, detail = body:sub(1, 500) }
+    end
+    return text_result(response)
+end
+
+-- Removes job folders left by an earlier run (KOReader quit mid-request), so no
+-- key-bearing config outlives its request. Touches only job-<time>-<n> folders.
+local function list_dir(base)
+    local names = {}
+    local ok, pipe = pcall(io.popen, "ls -1 " .. shell_quote(base) .. " 2>/dev/null", "r")
+    if not ok or not pipe then return names end
+    for line in pipe:lines() do names[#names + 1] = line end
+    pcall(function() pipe:close() end)
+    return names
+end
+
+local function sweep_stale(base, list)
+    local names = list(base)
+    for _, name in ipairs(names) do
+        local stamp = name:match("^job%-(%d+)%-%d+$")
+        if stamp and os.time() - tonumber(stamp) > 600 then
+            local folder = base .. "/" .. name
+            for _, f in ipairs({ "cfg", "body", "resp", "resp.status", "err", "pid", "done", "stop" }) do
+                pcall(os.remove, folder .. "/" .. f)
+            end
+            pcall(os.remove, folder)
+        end
+    end
+end
+
+function M.new(opts)
+    opts = opts or {}
+    local client = {}
+    local exec = opts.exec or os.execute
+
+    -- Sends prompt, or with none only asks whether the key and the model work.
+    local function launch(api_key, model, prompt, thinking)
+        if type(api_key) ~= "string" or trim(api_key) == "" then return nil, MISSING_KEY end
+        local curl = opts.curl or find_curl()
+        if not curl then return nil, NO_CURL end
+
+        local base = opts.dir or default_dir()
+        sweep_stale(base, opts.list_dir or list_dir)
+        job_counter = job_counter + 1
+        local folder = string.format("%s/job-%d-%d", base, os.time(), job_counter)
+        -- Made directly, not through exec: exec is only for the curl and kill commands.
+        os.execute("mkdir -p " .. shell_quote(base) .. " && mkdir -m 700 " .. shell_quote(folder))
+
+        local job = { folder = folder, check = prompt == nil,
+            seconds = not prompt and CHECK_SECONDS or thinking and THINKING_SECONDS or SECONDS }
+        for _, name in ipairs({ "cfg", "body", "resp", "status", "err", "pid", "done", "stop" }) do
+            job[name] = folder .. "/" .. name
+        end
+        job.status = job.resp .. ".status"
+
+        local url = "https://generativelanguage.googleapis.com/v1beta/models/" .. tostring(model)
+        local config = {
+            "silent",
+            "show-error",
+            "header = " .. curl_config_quote("Accept: application/json"),
+            "header = " .. curl_config_quote("x-goog-api-key: " .. api_key),
+        }
+        local ok, werr = true, nil
+        if prompt then
+            url = url .. ":generateContent"
+            config[#config + 1] = 'request = "POST"'
+            config[#config + 1] = "header = " .. curl_config_quote("Content-Type: application/json")
+            config[#config + 1] = "header = " .. curl_config_quote("Expect:")
+            config[#config + 1] = "data-binary = " .. curl_config_quote("@" .. job.body)
+            ok, werr = write_file(job.body,
+                json.encode({ contents = { { role = "user", parts = { { text = prompt } } } },
+                    generationConfig = { responseMimeType = "application/json", maxOutputTokens = M.MAX_OUTPUT,
+                        thinkingConfig = thinking and { thinkingLevel = thinking } or nil } }))
+        end
+        config[#config + 1] = "url = " .. curl_config_quote(url)
+        config[#config + 1] = ""
+        if ok then ok, werr = write_file(job.cfg, table.concat(config, "\n")) end
+        if not ok then
+            clean_up(job)
+            return nil, "Could not prepare the Gemini request. Nothing was sent. " .. tostring(werr)
+        end
+
+        -- One request in the background. Its pid is saved so cancel can kill it,
+        -- and the exit code is written last so poll knows it has finished.
+        -- The stop file is for a cancel that comes before the pid is there.
+        local stopped = "[ -e " .. shell_quote(job.stop) .. " ]"
+        local command = "( umask 077; " .. stopped .. " || { " .. shell_quote(curl)
+            .. " --disable --config " .. shell_quote(job.cfg)
+            .. " --ipv4 --http1.1 --connect-timeout 20 --max-time " .. job.seconds
+            .. " --write-out " .. shell_quote("\\n" .. STATUS_MARKER .. "%{http_code}\\n")
+            .. " -o " .. shell_quote(job.resp)
+            .. " >" .. shell_quote(job.status) .. " 2>" .. shell_quote(job.err)
+            .. " & echo $! > " .. shell_quote(job.pid)
+            .. "; " .. stopped .. " && kill $!"
+            .. "; wait $!; rc=$?; rm -f " .. shell_quote(job.cfg)
+            .. "; echo $rc > " .. shell_quote(job.done) .. "; }"
+            .. "; " .. stopped .. " && rm -rf " .. shell_quote(folder)
+            .. " ) >/dev/null 2>&1 &"
+        local started, exec_err = pcall(exec, command)
+        if not started then
+            clean_up(job)
+            return nil, "Could not start curl on this device. Nothing was sent. " .. tostring(exec_err)
+        end
+        logger.dbg("Whereabouts: Gemini request started")
+        return job
+    end
+
+    -- thinking: how long the model may think ("low"), or nil for its own default.
+    -- Models before Gemini 3 refuse the setting, so they are not given it.
+    function client:start(api_key, model, prompt, thinking)
+        local version = tonumber(tostring(model):match("^gemini%-(%d+)"))
+        return launch(api_key, model, tostring(prompt), version and version >= 3 and thinking or nil)
+    end
+
+    -- Asks Google about the model with this key: no book text goes with it.
+    -- poll then gives { ok = true } or the error, as for start.
+    function client:check(api_key, model)
+        return launch(api_key, model, nil)
+    end
+
+    -- nil while curl runs; otherwise the result. The job's files are deleted first.
+    function client:poll(job)
+        if job.result then return job.result end
+        local done = read_file(job.done)
+        if not done or trim(done) == "" then return nil end
+        local result = read_result(job, tonumber(trim(done)))
+        clean_up(job)
+        job.result = result
+        return result
+    end
+
+    function client:cancel(job)
+        -- A finished curl has no process left to kill (its pid may be reused).
+        local finished = read_file(job.done) ~= nil
+        local function pid_of()
+            return trim(read_file(job.pid) or ""):match("^%d+$")
+        end
+        local pid = pid_of()
+        if not finished and not pid then
+            -- curl is only just starting. Leave a stop file: the shell looks
+            -- for it after saving the pid, so either it sees the file or the
+            -- pid is there by now. The shell then removes the folder.
+            write_file(job.stop, "1")
+            pid = pid_of()
+            if not pid then
+                pcall(os.remove, job.cfg)
+                pcall(os.remove, job.body)
+            end
+        end
+        if not finished and pid then pcall(exec, "kill " .. pid) end
+        if finished or pid then clean_up(job) end
+        job.result = { ok = false, error = "The request was cancelled." }
+    end
+
+    return client
+end
+
+return M

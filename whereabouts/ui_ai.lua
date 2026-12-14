@@ -1,0 +1,731 @@
+-- Scan Book and Scan This Chapter (a mixin on Whereabouts).
+-- Device-only (KOReader UI modules); the flow spec runs it under stand-ins
+-- with a fake Gemini client.
+--
+-- The scan runs behind the reader, with no progress screen: chapters are
+-- extracted one at a time as they are needed, curl waits for Gemini on its
+-- own, and the checking is done in slices of about a tenth of a second.
+-- Everything it does happens in runStep callbacks, which do nothing once
+-- self.ai is another scan or nil: that is how Stop and closing the book end it.
+-- Nothing is sent before the reader confirms the estimate, and nothing is retried.
+-- The key is checked first, in a request of its own: no book text goes out
+-- with a key Google refuses.
+local ConfirmBox = require("ui/widget/confirmbox")
+local InfoMessage = require("ui/widget/infomessage")
+local UIManager = require("ui/uimanager")
+local logger = require("logger")
+local time = require("ui/time")
+local T = require("ffi/util").template
+local _ = require("gettext")
+local N_ = _.ngettext
+
+local ai_apply = require("whereabouts/ai_apply")
+local ai_check = require("whereabouts/ai_check")
+local ai_chunks = require("whereabouts/ai_chunks")
+local ai_http = require("whereabouts/ai_http")
+local ai_parse = require("whereabouts/ai_parse")
+local ai_prompt = require("whereabouts/ai_prompt")
+local bookdata = require("whereabouts/bookdata")
+local gazetteer = require("whereabouts/gazetteer")
+local pack = require("whereabouts/pack")
+local rank = require("whereabouts/rank")
+local scan = require("whereabouts/scan")
+local matter = require("whereabouts/matter")
+local viewmodel = require("whereabouts/viewmodel")
+
+local SLICE = 0.1 -- seconds of work between giving the screen back
+local PAUSE = 0.02
+local POLL = 1 -- seconds between looks at a running request
+-- Seconds after which a request is given up: this long after curl should have stopped itself.
+local GRACE = 60
+-- Only when Google says that it is busy (HTTP 503): how often the same request is
+-- sent again, and the seconds before each time.
+local BUSY_TRIES, BUSY_WAIT = 3, 60
+-- Pages that show how much text a page of this book holds.
+local ENOUGH_PAGES = 8
+
+local GENERIC = _("Whereabouts hit an error. Details are in crash.log.")
+local CUT_OFF = _("Gemini's reply was cut off. Nothing from it was used.")
+
+local function info(text)
+    UIManager:show(InfoMessage:new{ text = text })
+end
+
+local function blank(text)
+    return not text:find("%S")
+end
+
+-- 23456 -> "23,000": the estimate is only rough.
+local function rough(n)
+    n = math.floor(n / 1000 + 0.5) * 1000
+    if n < 1000 then return _("under 1,000") end
+    local s = string.format("%d", n)
+    local out
+    repeat
+        out = s
+        s = s:gsub("^(%d+)(%d%d%d)", "%1,%2")
+    until s == out
+    return out
+end
+
+return {
+    install = function(Whereabouts)
+        -- Starting ------------------------------------------------------------
+
+        function Whereabouts:onAiScanBook()
+            self:guarded("aiScan", "book")
+            return true
+        end
+
+        function Whereabouts:onAiScanChapter()
+            self:guarded("aiScan", "chapter")
+            return true
+        end
+
+        -- The chapters a scan of this scope would send, and whether they are
+        -- being scanned again. None: only the final check is left to do.
+        function Whereabouts:aiTodo(D, scope, n, ch)
+            if scope == "chapter" then return { ch }, false end
+            local A, todo = D.ai or {}, {}
+            for i = 1, n do
+                if not (A.done or {})[i] or (A.redo or {})[i] then todo[#todo + 1] = i end
+            end
+            if todo[1] or self:aiUnchecked(D) then return todo, false end
+            for i = 1, n do todo[i] = i end
+            return todo, true
+        end
+
+        -- Whether places of a scan still wait for the final check.
+        function Whereabouts:aiUnchecked(D)
+            return (D.ai or {}).checked ~= ai_check.VERSION and ai_check.items(D)[1] ~= nil
+        end
+
+        -- What the reader knows chapter ch as. The plugin counts every entry in the
+        -- table of contents, title page included, so its own number would mislead.
+        function Whereabouts:chapterName(ch)
+            local title = (self:chapters():title(ch) or ""):gsub("[ \t-\r]+", " "):gsub("^ ", ""):gsub(" $", "")
+            if title == "" then return T(_("part %1 of the book"), ch) end
+            if title:find("^%d+%.?$") or title:find("^[IVXLC]+%.?$") then
+                return T(_("chapter %1"), (title:gsub("%.$", "")))
+            end
+            return "“" .. title .. "”"
+        end
+
+        -- The chapters Scan Book passes over, see matter. pages: from page_counts.
+        function Whereabouts:extraChapters(pages)
+            local C = self:chapters()
+            return matter.extras(C:count(), function(ch) return C:title(ch) end, pages)
+        end
+
+        -- A rough count of requests for the chapters in todo. When too little of the
+        -- book has been measured, a chapter is read to see how much text a page holds:
+        -- the current one, or when that is short (a cover, a closing note), the shortest
+        -- that is not. Nothing is sent.
+        function Whereabouts:aiEstimate(D, todo)
+            local C = self:chapters()
+            local n, lengths = C:count(), {}
+            for _i, from in ipairs({ D.scan, D.ai or {} }) do
+                if from.chapters == n then
+                    for ch, len in pairs(from.lengths or {}) do lengths[ch] = len end
+                end
+            end
+            local pages, measured = C:page_counts(), 0
+            for ch in pairs(lengths) do measured = measured + (pages[ch] or 0) end
+            local one = #todo == 1 and todo[1]
+            local extras = self:extraChapters(pages)
+            if not one then
+                local story = {}
+                for _i, ch in ipairs(todo) do
+                    if not extras[ch] then story[#story + 1] = ch end
+                end
+                todo = story
+            end
+            if (measured < ENOUGH_PAGES or (one and not lengths[one])) and not self:selectingText() then
+                local pos, known = self:currentPos()
+                local ch = one or known and pos.ch
+                if ch and not one and extras[ch] then ch = nil end
+                -- A closing note of a few lines to the page says little about the book:
+                -- half as long as most chapters will do.
+                local sizes = {}
+                for _i, i in ipairs(todo) do
+                    if (pages[i] or 0) >= ENOUGH_PAGES then sizes[#sizes + 1] = pages[i] end
+                end
+                table.sort(sizes)
+                local usual = math.max(ENOUGH_PAGES, (sizes[math.ceil(#sizes / 2)] or 0) / 2)
+                if not one and (not ch or (pages[ch] or 0) < usual) then
+                    ch = nil
+                    for _i, i in ipairs(todo) do
+                        local p, best = pages[i] or 0, ch and pages[ch] or 0
+                        local better
+                        if best >= usual then better = p >= usual and p < best else better = p > best end
+                        if better then ch = i end
+                    end
+                end
+                if ch and (one or (pages[ch] or 0) >= 3) then
+                    local ok, text = pcall(C.chapter_text, C, ch)
+                    if ok and type(text) == "string" then lengths[ch] = #text end
+                end
+            end
+            return ai_chunks.estimate({ chapters = todo, lengths = lengths, pages = pages })
+        end
+
+        function Whereabouts:aiScan(scope)
+            if self.ai then
+                info(_("A scan is already running. You can stop it from the Whereabouts menu."))
+                return
+            end
+            local C = self:chapters()
+            if not C:supported() then
+                info(_("This kind of file cannot be scanned. EPUB books can. Show on Map still works."))
+                return
+            end
+            if self:geminiKey() == "" then
+                info(_("Scanning needs your own Gemini API key. Add it in Whereabouts → Settings. Show on Map works without one."))
+                return
+            end
+            if not self:getPack() then return end
+            local D, n = self:getBook(), C:count()
+            if not self.book_settings then -- see bookProblem
+                local _dir, file = self:bookFile()
+                info(T(_("Nothing was sent: results could not be saved for this book, because Whereabouts cannot read its saved places. To start again, close the book, then rename or delete this file:\n\n%1"),
+                    file or "whereabouts.lua"))
+                return
+            end
+            if bookdata.list_changed(D, "ai", n) then
+                if not bookdata.ai_any(D) then
+                    bookdata.reset_ai(D)
+                else
+                    UIManager:show(ConfirmBox:new{
+                        text = _("This book's chapter list has changed since its last scan. Replace the old results? Places you chose or added are kept."),
+                        ok_text = _("Scan Again"),
+                        ok_callback = function()
+                            bookdata.reset_ai(D)
+                            self.book_dirty = true
+                            self:saveBook()
+                            self:refreshView()
+                            UIManager:nextTick(function() self:guarded("aiScan", scope) end)
+                        end,
+                    })
+                    return
+                end
+            end
+            local ch
+            if scope == "chapter" then
+                local pos, known = self:currentPos()
+                if not known then
+                    info(_("Whereabouts could not find the current chapter."))
+                    return
+                end
+                ch = pos.ch
+            end
+            local todo, again = self:aiTodo(D, scope, n, ch)
+            if not todo[1] then
+                UIManager:show(ConfirmBox:new{
+                    text = _("Check the places found so far? Gemini looks at them all together and takes off what is not a place in this book.\n\nTheir names and short quotes are sent to Google Gemini, in 1 request."),
+                    ok_text = _("Check"),
+                    ok_callback = function()
+                        UIManager:nextTick(function() self:guarded("aiStart", scope, todo, false, 0) end)
+                    end,
+                })
+                return
+            end
+            local est = self:aiEstimate(D, todo)
+            local last = scope == "book" and 1 or 0 -- the final check
+            local lines = {}
+            if scope == "chapter" then
+                lines[1] = T(_("Scan %1?"), self:chapterName(ch))
+            elseif again then
+                lines[1] = _("Scan the whole book again? Places you chose, added or removed are kept.")
+            elseif #todo < n then
+                lines[1] = T(N_("Scan the last chapter left?", "Scan the %1 chapters left?", #todo), #todo)
+            else
+                lines[1] = _("Scan the whole book?")
+            end
+            local high = math.max(1, est.high)
+            local low, top = math.max(1, est.low) + last, high + last
+            local range = low < top and T(_("%1 to %2 requests"), low, top)
+                or (top == 1 and _("1 request") or T(_("%1 requests"), top))
+            lines[2] = scope == "chapter" and T(_("The chapter's text is sent to Google Gemini, in about %1."), range)
+                or T(_("The book's text is sent to Google Gemini, in about %1. You can keep reading."), range)
+            UIManager:show(ConfirmBox:new{
+                text = table.concat(lines, "\n\n"),
+                ok_text = _("Scan"),
+                ok_callback = function()
+                    UIManager:nextTick(function() self:guarded("aiStart", scope, todo, again, high) end)
+                end,
+            })
+        end
+
+        function Whereabouts:aiStart(scope, todo, again, max)
+            if self.ai or not self:chapters():supported() then return end
+            local ok, waits, connected = pcall(function()
+                local manager = require("ui/network/manager")
+                local linked = manager:isConnected()
+                -- May ask to turn Wi-Fi on, and then starts the scan itself.
+                return manager:willRerunWhenOnline(function()
+                    self:guarded("aiStart", scope, todo, again, max)
+                end), linked
+            end)
+            if ok and waits then
+                -- On Wi-Fi without internet, KOReader does not call back.
+                if connected then
+                    info(_("Wi-Fi is on, but there is no internet connection yet. Nothing was sent. Try again in a moment."))
+                end
+                return
+            end
+            local D = self:getBook()
+            local A = ai_apply.layer(D)
+            A.chapters = self:chapters():count()
+            if scope == "book" then A.checked = nil end
+            if again then
+                for _i, ch in ipairs(todo) do A.redo[ch] = true end
+            end
+            self.book_dirty = true
+            local run = { D = D, scope = scope, todo = todo, next = 1, max = max, sent = 0,
+                parts = {}, size = 0, queue = {}, client = self:geminiClient() }
+            self.ai = run
+            self:aiLater(run, 0.1, "aiCheckKey")
+        end
+
+        -- Replaced by the specs.
+        function Whereabouts:geminiClient()
+            return ai_http.new()
+        end
+
+        -- Running -------------------------------------------------------------
+
+        -- Runs fn() as a part of this scan; an error ends the scan, not KOReader.
+        function Whereabouts:aiProtect(run, fn)
+            if self.ai ~= run then return end
+            local ok, err = xpcall(fn, function(e) return { e = e, trace = debug.traceback(tostring(e), 2) } end)
+            if ok then return end
+            logger.warn("Whereabouts: AI scan failed:", self:withoutKey(err.trace))
+            self:aiStop(run, gazetteer.is_db_error(err.e) and _(pack.MESSAGES.incompatible) or GENERIC, true)
+        end
+
+        function Whereabouts:aiLater(run, seconds, method, ...)
+            local n, args = select("#", ...), { ... }
+            UIManager:scheduleIn(seconds, function()
+                self:aiProtect(run, function() self[method](self, run, unpack(args, 1, n)) end)
+            end)
+        end
+
+        -- Runs work(step) in slices, then done(result). A scan that ended
+        -- meanwhile is simply never carried on, so nothing is half applied.
+        function Whereabouts:aiSlices(run, work, done)
+            local began
+            local slice = time.s(self.scan_slice or SLICE)
+            local co = coroutine.create(function()
+                return work(function()
+                    if time.since(began) >= slice then coroutine.yield() end
+                end)
+            end)
+            local function go()
+                self:aiProtect(run, function()
+                    began = time.now()
+                    local ok, result = coroutine.resume(co)
+                    if not ok then error(result, 0) end
+                    if coroutine.status(co) == "dead" then return done(result) end
+                    UIManager:scheduleIn(PAUSE, go)
+                end)
+            end
+            go()
+        end
+
+        function Whereabouts:aiCheckKey(run)
+            run.again = function() self:aiCheckKey(run) end
+            local job, err = run.client:check(self:geminiKey(), self:geminiModel())
+            if not job then return self:aiStop(run, err, true) end
+            self:aiAwait(run, job, "aiFill")
+        end
+
+        -- Waits for a request, keeping the device awake; then calls method with its result.
+        function Whereabouts:aiAwait(run, job, method, ...)
+            run.job, run.deadline = job, os.time() + (job.seconds or 180) + GRACE
+            UIManager:preventStandby()
+            run.awake = true
+            self:aiLater(run, POLL, "aiPoll", method, ...)
+        end
+
+        -- Extracting text clears a selection, so a scan waits for it to end.
+        function Whereabouts:selectingText()
+            local hl = self.ui and self.ui.highlight
+            return hl ~= nil and (hl.hold_pos or hl.selected_text or hl.select_mode) and true or false
+        end
+
+        -- Adds chapters to the request until the next one does not fit (it
+        -- then waits in run.held), one chapter per turn.
+        function Whereabouts:aiFill(run)
+            if run.queue[1] then return self:aiFind(run, { table.remove(run.queue, 1) }) end
+            local held = run.held
+            if not held then
+                local ch = run.todo[run.next]
+                if not ch then
+                    if run.parts[1] then return self:aiSendParts(run) end
+                    if run.scope == "book" then return self:aiCheckPlaces(run) end
+                    return self:aiFinished(run)
+                end
+                if self:selectingText() then return self:aiLater(run, 1, "aiFill") end
+                local C = self:chapters()
+                -- Notes, an index and the like hold no story, and their names are many.
+                run.extras = run.extras or self:extraChapters(C:page_counts())
+                local text = run.scope == "book" and run.extras[ch] and "" or C:chapter_text(ch)
+                if text == nil and run.scope == "book" then
+                    -- The rest of the book need not wait for it.
+                    run.unread = (run.unread or 0) + 1
+                    run.next = run.next + 1
+                    return self:aiLater(run, PAUSE, "aiFill")
+                elseif text == nil then
+                    return self:aiStop(run, T(_("Whereabouts could not read the text of %1."), self:chapterName(ch)), true)
+                end
+                run.next = run.next + 1
+                ai_apply.layer(run.D).lengths[ch] = #text
+                held = { ch = ch, off = 0, text = text }
+                run.held = held
+            end
+            local size = #held.text
+            if size > ai_chunks.MAX_CHARS then
+                if run.parts[1] then return self:aiSendParts(run) end
+                run.held = nil
+                local pieces = ai_chunks.split(held.text, ai_chunks.MAX_CHARS)
+                local waiting = ai_apply.layer(run.D).partial[held.ch]
+                -- A long chapter stopped half way carries on where it was.
+                local from = waiting and waiting.parts == #pieces and waiting.parts_done or 0
+                for i = from + 1, #pieces do
+                    run.queue[#run.queue + 1] = { ch = held.ch, off = pieces[i].off, text = pieces[i].text,
+                        part = i, parts = #pieces }
+                end
+            elseif not run.parts[1] or ai_chunks.joins(run.parts[#run.parts].ch, run.size, held.ch, size) then
+                run.parts[#run.parts + 1], run.held = held, nil
+                run.size = run.size + size
+            else
+                return self:aiSendParts(run)
+            end
+            self:aiLater(run, PAUSE, "aiFill")
+        end
+
+        function Whereabouts:aiSendParts(run)
+            local parts = run.parts
+            run.parts, run.size = {}, 0
+            self:aiFind(run, parts)
+        end
+
+        -- "Dodge" may be Dodge City: adds such towns to what a name may mean.
+        function Whereabouts:addCities(result)
+            local have = {}
+            for _i, r in ipairs(result.rows) do have[r.id] = true end
+            for _i, r in ipairs(self.gaz:lookup_city(result.norm)) do
+                if not have[r.id] then result.rows[#result.rows + 1] = r end
+            end
+        end
+
+        -- Finds the candidate names in the parts, builds the prompt and sends it.
+        function Whereabouts:aiFind(run, parts)
+            local with_text = {}
+            for _i, p in ipairs(parts) do
+                if not blank(p.text) then with_text[#with_text + 1] = p end
+            end
+            if not with_text[1] then -- pictures or empty pages only: nothing to ask
+                return self:aiApply(run, parts, {}, { book = {}, records = {} })
+            end
+            if run.sent >= run.max then return self:aiAskMore(run, parts) end
+            local D = run.D
+            self:aiSlices(run, function(step)
+                local results = {}
+                for _i, p in ipairs(with_text) do
+                    local found = scan.find(self.matcher, function(n) return self:placesFor(n) end, p.text, step,
+                        function(n) return self:featuresFor(n) end)
+                    for _j, r in ipairs(found) do
+                        if r.single then self:addCities(r) end
+                        results[#results + 1] = { norm = r.norm, text = r.text, rows = r.rows, ch = p.ch,
+                            start = r.start, cue = r.cue, in_name = r.in_name }
+                    end
+                end
+                local confirmed = viewmodel.visible(D, { pos = { ch = 0, off = 0 }, guard = false })
+                local ctx = rank.context(bookdata.places_of(D, confirmed))
+                -- Before anything is confirmed, the countries and states the text names.
+                if ctx.n == 0 then
+                    local main, weights, total = scan.main_countries(D, results)
+                    if main then ctx.main, ctx.countries, ctx.n = main, weights, total end
+                end
+                local candidates, options = ai_prompt.candidates(results, D.edits.removed, ctx)
+                local args = self:aiBook(run)
+                args.candidates, args.parts = candidates, {}
+                for i, p in ipairs(with_text) do
+                    args.parts[i] = { ch = p.ch, title = self:chapters():title(p.ch), text = p.text }
+                end
+                return { prompt = ai_prompt.build(args), options = options, candidates = candidates }
+            end, function(ready)
+                self:aiSend(run, parts, ready)
+            end)
+        end
+
+        -- What every prompt says about the book.
+        function Whereabouts:aiBook(run)
+            local args, props = ai_apply.context(run.D), self.ui.doc_props or {}
+            args.title, args.author = props.display_title or props.title, props.authors
+            return args
+        end
+
+        -- The scan needs more requests than the reader agreed to.
+        function Whereabouts:aiAskMore(run, parts)
+            local rest = {}
+            for i = run.next, #run.todo do rest[#rest + 1] = run.todo[i] end
+            local more = 1 + #run.queue + (run.held and 1 or 0) + self:aiEstimate(run.D, rest).high
+            UIManager:show(ConfirmBox:new{
+                text = T(_("The scan has used its %1 requests and is not finished. Send up to %2 more?"),
+                    run.sent, more + (run.scope == "book" and 1 or 0)),
+                ok_text = _("Carry on"),
+                cancel_text = _("Stop"),
+                dismissable = false,
+                ok_callback = function()
+                    run.max = run.sent + more
+                    self:aiLater(run, PAUSE, "aiFind", parts)
+                end,
+                cancel_callback = function() self:aiStop(run, _("Scan stopped."), true) end,
+            })
+        end
+
+        function Whereabouts:aiSend(run, parts, ready)
+            run.again = function() self:aiSend(run, parts, ready) end
+            local job, err = run.client:start(self:geminiKey(), self:geminiModel(), ready.prompt)
+            if not job then return self:aiStop(run, err, true) end
+            run.sent = run.sent + 1
+            self:aiAwait(run, job, "aiReply", parts, ready)
+        end
+
+        -- Lets the device sleep again.
+        local function rest(run)
+            if run.awake then
+                run.awake = nil
+                UIManager:allowStandby()
+            end
+        end
+
+        function Whereabouts:aiPoll(run, method, ...)
+            local result = run.client:poll(run.job)
+            if not result then
+                if os.time() > run.deadline then
+                    return self:aiStop(run, _("Gemini did not answer in time."), true)
+                end
+                return self:aiLater(run, POLL, "aiPoll", method, ...)
+            end
+            run.job = nil
+            if not result.ok then
+                logger.warn("Whereabouts: request failed:", (self:withoutKey(result.detail or result.error):gsub("[%z\1-\31\127-\255]", " ")))
+                if result.http_status == 503 then return self:aiBusy(run, method) end
+            end
+            rest(run)
+            if not result.ok then
+                if not (result.refused and method == "aiReply" and run.scope == "book") then
+                    return self:aiStop(run, result.error, true)
+                end
+            end
+            run.busy, run.waiting = nil, nil
+            self[method](self, run, result, ...)
+        end
+
+        -- Google is busy: waits, still awake, and sends the same request again.
+        function Whereabouts:aiBusy(run, method)
+            if method ~= "aiFill" then run.sent = run.sent - 1 end -- nothing came of it
+            run.busy = (run.busy or 0) + 1
+            if run.busy > BUSY_TRIES then
+                rest(run)
+                return self:aiStop(run, T(_("Google's service is busy. Whereabouts tried %1 more times, a minute apart."), BUSY_TRIES), true)
+            end
+            run.waiting = true
+            self:aiLater(run, BUSY_WAIT, "aiAgain")
+        end
+
+        function Whereabouts:aiAgain(run)
+            run.waiting = nil
+            rest(run)
+            run.again()
+        end
+
+        function Whereabouts:aiReply(run, result, parts, ready)
+            if result.refused then
+                -- Asking again would not help, and the rest of the book need not wait.
+                run.queue = {} -- the other parts of a long chapter
+                run.unanswered = (run.unanswered or 0) + #parts
+                return self:aiLater(run, PAUSE, "aiFill")
+            end
+            local chapters = {}
+            for _i, p in ipairs(parts) do chapters[p.ch] = true end
+            local reply, err, cut = ai_parse.parse(result.text, { options = ready.options, chapters = chapters }, result.partial)
+            if not reply or reply.finished then
+                logger.warn("Whereabouts: Gemini reply cut off or unreadable,", ai_parse.shape(result.text))
+            end
+            if reply and reply.finished and #parts == 1 then
+                reply.finished[parts[1].ch] = ai_apply.covers(reply, parts[1].ch, ready.candidates, self.pack.fold.fold) or nil
+            end
+            if reply and reply.finished and not next(reply.finished) then reply, cut = nil, true end
+            if reply and (not reply.finished or #parts == 1) then
+                run.bad = 0
+            elseif run.scope ~= "book" then
+                return self:aiStop(run, cut == false and _(err) or CUT_OFF, true)
+            else
+                -- The other parts of a long chapter are no use without this one.
+                run.queue = {}
+                -- The rest of the book need not wait: the chapters it finished
+                -- are used, and the others stay to be scanned. Nothing is sent
+                -- again. A reply with nothing in it ends the scan when it is the
+                -- second in a row, or the last.
+                local usable = {}
+                for _i, p in ipairs(parts) do
+                    if reply and reply.finished[p.ch] then usable[#usable + 1] = p end
+                end
+                run.bad = reply and 0 or (run.bad or 0) + 1
+                local more = run.held or run.todo[run.next]
+                if run.bad >= 2 or (run.bad == 1 and not more) then return self:aiStop(run, cut and CUT_OFF or _(err), true) end
+                run.unanswered = (run.unanswered or 0) + #parts - #usable
+                if not reply then return self:aiLater(run, PAUSE, "aiFill") end
+                parts = usable
+            end
+            self:aiApply(run, parts, ready.options, reply, ready.candidates)
+        end
+
+        function Whereabouts:aiApply(run, parts, options, reply, candidates)
+            self:aiSlices(run, function(step)
+                local ignored = {}
+                for _i, norm in ipairs(self.settings:readSetting("ignore_added") or {}) do ignored[norm] = true end
+                local summary, err = ai_apply.receive(run.D, reply, {
+                    parts = parts, options = options, candidates = candidates, n_chapters = self:chapters():count(),
+                    lookup = function(n) return self.gaz:lookup(n) end,
+                    fold = self.pack.fold.fold, step = step, ignored = ignored, given = self.given_names,
+                })
+                return summary or { err = err }
+            end, function(summary)
+                if summary.err then
+                    logger.warn("Whereabouts: AI results refused:", summary.err)
+                    return self:aiStop(run, GENERIC, true)
+                end
+                run.unused = (run.unused or 0) + summary.unsupported
+                run.unanswered = (run.unanswered or 0) + (summary.unanswered or 0)
+                self.book_dirty = true
+                self:saveBook()
+                if self.view and self.view.kind == "book" then self:refreshView() end
+                collectgarbage() -- a Kindle has little memory to spare
+                self:aiLater(run, PAUSE, "aiFill")
+            end)
+        end
+
+        -- The final check: see ai_check. The places are saved already, so when it
+        -- fails nothing is lost and the reader can ask for it again.
+        function Whereabouts:aiCheckPlaces(run)
+            run.again = function() self:aiCheckPlaces(run) end
+            local items = ai_check.items(run.D)
+            if not items[1] then return self:aiFinished(run) end
+            run.checking = true
+            local args = self:aiBook(run)
+            args.items = items
+            local job, err = run.client:start(self:geminiKey(), self:checkModel(), ai_check.prompt(args), "low")
+            if not job then return self:aiStop(run, err, true) end
+            run.sent = run.sent + 1
+            self:aiAwait(run, job, "aiChecked", items)
+        end
+
+        function Whereabouts:aiChecked(run, result, items)
+            local refused, capitals
+            if not result.partial then refused, capitals = ai_check.parse(result.text, items) end
+            if not refused then
+                logger.warn("Whereabouts: final check unreadable,", ai_parse.shape(result.text))
+                return self:aiStop(run, _("Gemini's final check could not be used."), true)
+            end
+            local A = ai_apply.layer(run.D)
+            A.not_places, A.capitals, A.checked = refused, capitals, ai_check.VERSION
+            self.book_dirty = true
+            self:aiFinished(run)
+        end
+
+        -- Ending --------------------------------------------------------------
+
+        -- The key never reaches a message or the log, even inside Google's own words.
+        function Whereabouts:withoutKey(text)
+            local key = self:geminiKey()
+            if key == "" then return tostring(text) end
+            return (tostring(text):gsub(key:gsub("%p", "%%%0"), "(key)"))
+        end
+
+        -- Ends the scan: cancels its request, keeps finished chapters. text:
+        -- what to tell the reader (nil: nothing). resume: also say how to carry on.
+        function Whereabouts:aiStop(run, text, resume)
+            if not run or self.ai ~= run then return end
+            self.ai = nil
+            if run.job then pcall(run.client.cancel, run.client, run.job) end
+            rest(run)
+            self:saveBook()
+            if not text then return end
+            text = self:withoutKey(text)
+            -- A connection error ends with curl's own words, without a full stop.
+            if not text:find("[%.%?!]%s*$") then text = text .. "." end
+            if resume and run.checking then
+                text = text .. " " .. _("The places found are kept. Choose Finish Scan to check them.")
+            elseif resume and run.scope == "book" then
+                local n = self:chapters():count()
+                text = text .. " " .. T(_("%1 of %2 chapters are done. Choose Scan Book to carry on."),
+                    bookdata.ai_done(run.D, n), n)
+            elseif resume then
+                text = text .. " " .. _("Choose Scan This Chapter to try again.")
+            end
+            info(text)
+        end
+
+        function Whereabouts:aiFinished(run)
+            -- Finding the reading position would clear a selection too.
+            if self:selectingText() then return self:aiLater(run, 1, "aiFinished") end
+            self.ai = nil
+            self:saveBook()
+            -- Every place found, also those the spoiler guard still hides.
+            local at = self:at()
+            local mentions = {}
+            for _i, m in ipairs(viewmodel.visible(run.D, { pos = at.pos, guard = false, chapters = at.chapters })) do
+                if run.scope == "book" or m.ch == run.todo[1] then mentions[#mentions + 1] = m end
+            end
+            local n = #viewmodel.pins(run.D, mentions)
+            local text = T(N_("Scan finished: 1 place.", "Scan finished: %1 places.", n), n)
+            if at.guard and n > 0 then text = text .. " " .. _("They appear on the map as you read.") end
+            local missed = (run.unanswered or 0) + (run.unread or 0)
+            if missed > 0 then
+                text = text .. "\n\n" .. (run.scope == "book"
+                    and T(N_("1 chapter could not be scanned. Choose Scan Book to try it again.",
+                        "%1 chapters could not be scanned. Choose Scan Book to try them again.", missed), missed)
+                    or _("Gemini gave no answer for this chapter. Choose Scan This Chapter to try again."))
+            end
+            info(text)
+            self:refreshView()
+        end
+
+        -- Menu ----------------------------------------------------------------
+
+        function Whereabouts:aiMenuText(scope)
+            local run = self.ai
+            local plain = scope == "book" and _("Scan Book") or _("Scan This Chapter")
+            if run and run.scope == scope then
+                if scope == "chapter" then return _("Scanning This Chapter, Tap to Stop") end
+                if run.waiting then return _("Google Is Busy, Trying Again Soon, Tap to Stop") end
+                if run.checking then return _("Checking Places, Tap to Stop") end
+                return T(_("Scanning: %1 of %2 Chapters, Tap to Stop"),
+                    bookdata.ai_done(run.D, run.D.ai.chapters), run.D.ai.chapters)
+            end
+            if scope == "chapter" then return plain end
+            local ok, done, n = pcall(function()
+                local C = self:chapters()
+                if not C:supported() then return 0, 1 end
+                return bookdata.ai_done(self:getBook(), C:count()), C:count()
+            end)
+            if not ok or done == 0 then return plain end
+            if done >= n then return self:aiUnchecked(self:getBook()) and _("Finish Scan") or _("Scan Book Again") end
+            return T(_("Scan Book (%1 of %2 Done)"), done, n)
+        end
+
+        function Whereabouts:aiMenuTap(scope)
+            local run = self.ai
+            if run and run.scope == scope then
+                self:aiStop(run, _("Scan stopped."), true)
+            else
+                self:guarded("aiScan", scope)
+            end
+        end
+    end,
+}

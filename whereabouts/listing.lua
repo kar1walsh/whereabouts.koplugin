@@ -1,0 +1,71 @@
+-- The order and the pages of the list of places. Pure Lua 5.1.
+local listing = {}
+
+-- The groups of the list by kind, in order, and the sorts (symbols.lua) in each.
+listing.GROUPS = {
+    { id = "towns", "capital", "city", "town" },
+    { id = "areas", "country", "region" },
+    { id = "nature", "river", "water", "nature" },
+    { id = "others", "historic", "other" },
+}
+local GROUP_OF = {}
+for i, group in ipairs(listing.GROUPS) do
+    for _, sort in ipairs(group) do GROUP_OF[sort] = i end
+end
+
+-- pins: with symbol and count. fold(text): for the alphabet, accents aside.
+-- Returns { { pin }, ... } from A to Z, or by kind, each group headed by a
+-- { group = id } and the most mentioned first.
+function listing.rows(pins, fold, by_kind)
+    local list = {}
+    for i, pin in ipairs(pins) do
+        local name = fold(pin.label or pin.place.name or "")
+        list[i] = { pin = pin, name = name:gsub("^the (.)", "%1"), n = i }
+    end
+    table.sort(list, function(a, b)
+        if by_kind and (a.pin.count or 0) ~= (b.pin.count or 0) then return (a.pin.count or 0) > (b.pin.count or 0) end
+        if a.name ~= b.name then return a.name < b.name end
+        return a.n < b.n
+    end)
+    local out = {}
+    if not by_kind then
+        for i, e in ipairs(list) do out[i] = { pin = e.pin } end
+        return out
+    end
+    for i, group in ipairs(listing.GROUPS) do
+        local headed = false
+        for _, e in ipairs(list) do
+            if (GROUP_OF[e.pin.symbol] or #listing.GROUPS) == i then
+                if not headed then out[#out + 1], headed = { group = group.id }, true end
+                out[#out + 1] = { pin = e.pin }
+            end
+        end
+    end
+    return out
+end
+
+-- Cuts rows into pages of height. A heading never ends a page, and a group that
+-- goes on over the page has its heading there again.
+function listing.pages(rows, height, row_h, head_h)
+    local pages, page, used, group = {}, {}, 0, nil
+    local function turn()
+        pages[#pages + 1], page, used = page, {}, 0
+    end
+    for _, row in ipairs(rows) do
+        if row.group then
+            group = row
+            if page[1] and used + head_h + row_h > height then turn() end
+            page[#page + 1], used = row, used + head_h
+        else
+            if page[1] and used + row_h > height then
+                turn()
+                if group then page[1], used = group, head_h end
+            end
+            page[#page + 1], used = row, used + row_h
+        end
+    end
+    if page[1] then pages[#pages + 1] = page end
+    return pages
+end
+
+return listing
