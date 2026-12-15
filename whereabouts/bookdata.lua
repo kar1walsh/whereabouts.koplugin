@@ -57,8 +57,10 @@ local function well_formed(t, newer)
     if not tables(t.scan or {}, { "done", "lengths", "people", "region" }) then return false end
     if not tables(t.ai or {}, { "done", "redo", "partial", "unresolved", "context", "lengths", "not_places" }) then return false end
     for key, p in pairs(t.places or {}) do
-        if type(key) ~= "string" or type(p) ~= "table" or type(p.lat) ~= "number"
-            or type(p.lon) ~= "number" then return false end
+        -- A place of a fictional world has no position until it is found on the book's map.
+        local placed = type(p) == "table" and (type(p.lat) == "number" and type(p.lon) == "number"
+            or p.invented == true and p.lat == nil and p.lon == nil)
+        if type(key) ~= "string" or not placed then return false end
     end
     local n = 0
     for _, m in pairs(t.mentions or {}) do
@@ -107,6 +109,7 @@ function bookdata.migrate(t)
     t.edits.resolved = t.edits.resolved or {}
     t.edits.removed = t.edits.removed or {}
     if not t.edits.chosen then mark_hand_made(t) end
+    bookdata.tidy_maps(t)
     return t
 end
 
@@ -594,6 +597,166 @@ function bookdata.places_of(D, mentions)
         end
     end
     return out
+end
+
+-- Kind of book --------------------------------------------------------------------
+
+-- real: set in the real world; real_invented: the real world with fictional places;
+-- invented: a fictional world. Books saved before this was known count as real.
+bookdata.KINDS = { real = true, real_invented = true, invented = true }
+
+function bookdata.kind(D)
+    return bookdata.KINDS[D.kind] and D.kind or "real"
+end
+
+-- source: "ai" (from a scan) or "reader". Never replaces the reader's own choice
+-- with the AI's. True when the kind was set.
+function bookdata.set_kind(D, kind, source)
+    if not bookdata.KINDS[kind] or (source ~= "ai" and source ~= "reader") then return false end
+    if source == "ai" and D.kind_source == "reader" then return false end
+    D.kind, D.kind_source = kind, source
+    return true
+end
+
+-- The kind with most votes after one more for kind (ties keep the current one);
+-- the reader's own choice always stays. Saves nothing.
+function bookdata.kind_after_vote(D, kind)
+    if D.kind_source == "reader" then return bookdata.kind(D) end
+    local votes = {}
+    if type(D.kind_votes) == "table" then
+        for k, n in pairs(D.kind_votes) do votes[k] = n end
+    elseif D.kind_source == "ai" then
+        votes[bookdata.kind(D)] = 1 -- saved before votes were kept
+    end
+    if bookdata.KINDS[kind] then votes[kind] = (votes[kind] or 0) + 1 end
+    local best = D.kind_source and bookdata.kind(D) or nil
+    for k, n in pairs(votes) do
+        if bookdata.KINDS[k] and (not best or n > (votes[best] or 0)) then best = k end
+    end
+    return best or "real"
+end
+
+-- Each scan reply says what kind of world the book is set in: a later majority
+-- corrects the first answer.
+function bookdata.vote_kind(D, kind)
+    if not bookdata.KINDS[kind] then return end
+    local after = bookdata.kind_after_vote(D, kind)
+    if type(D.kind_votes) ~= "table" then
+        D.kind_votes = D.kind_source == "ai" and { [bookdata.kind(D)] = 1 } or {}
+    end
+    D.kind_votes[kind] = (D.kind_votes[kind] or 0) + 1
+    if D.kind_source ~= "reader" then bookdata.set_kind(D, after, "ai") end
+end
+
+-- The book's own maps ---------------------------------------------------------------
+
+-- A book has the world map and up to MAX_MAPS of its own pictures. Each place
+-- keeps where it is on each of them: spots[id] = { u, v, how = "drawn" | "near" }.
+bookdata.MAX_MAPS = 6
+
+-- Books saved with one map (D.book_map, p.u / p.v / p.on_map) move into map m1.
+local function migrate_maps(D)
+    local old = D.book_map
+    D.book_map = nil
+    if type(old) ~= "table" or type(old.path) ~= "string" then
+        for _, p in pairs(D.places or {}) do p.u, p.v, p.on_map = nil, nil, nil end
+        return
+    end
+    local read = false
+    for _, p in pairs(D.places or {}) do
+        if p.on_map ~= nil then read = true end
+        if p.u and p.v and (p.on_map == true or p.on_map == "near") then
+            bookdata.set_spot(p, "m1", p.u, p.v, p.on_map == true and "drawn" or "near")
+        end
+        p.u, p.v, p.on_map = nil, nil, nil
+    end
+    D.maps = { { id = "m1", path = old.path, w = old.w, h = old.h, read = read } }
+    D.next_map = 2
+end
+
+-- { { id, path, w, h, title, read } ... }, in the order they were chosen.
+function bookdata.maps(D)
+    if D.book_map ~= nil then migrate_maps(D) end
+    if type(D.maps) ~= "table" then D.maps = {} end
+    return D.maps
+end
+
+function bookdata.map(D, id)
+    for _, m in ipairs(bookdata.maps(D)) do if m.id == id then return m end end
+    return nil
+end
+
+-- pic: { path, w, h, title }. The new map's id, or nil when the book has
+-- MAX_MAPS already or the picture is one of them.
+function bookdata.add_map(D, pic)
+    local maps = bookdata.maps(D)
+    if #maps >= bookdata.MAX_MAPS then return nil end
+    for _, m in ipairs(maps) do if m.path == pic.path then return nil end end
+    local n = math.max(D.next_map or 1, #maps + 1)
+    local id = "m" .. n
+    D.next_map = n + 1
+    maps[#maps + 1] = { id = id, path = pic.path, w = pic.w, h = pic.h,
+        title = pic.title ~= "" and pic.title or nil, read = false }
+    return id
+end
+
+function bookdata.remove_map(D, id)
+    local maps = bookdata.maps(D)
+    for i = #maps, 1, -1 do if maps[i].id == id then table.remove(maps, i) end end
+    bookdata.clear_spots(D, id)
+end
+
+local HOW = { drawn = true, near = true }
+
+local function good_spot(s)
+    return type(s) == "table" and type(s.u) == "number" and type(s.v) == "number"
+        and s.u == s.u and s.v == s.v and HOW[s.how] and true or false
+end
+
+function bookdata.spot(D, place, id)
+    if D.book_map ~= nil then migrate_maps(D) end
+    local s = type(place.spots) == "table" and place.spots[id]
+    return good_spot(s) and s or nil
+end
+
+-- Leaves out, on loading, any map or spot that is damaged: a map without its
+-- picture's path or size, a second map with the same id or picture, a spot
+-- without a position. The rest of the book is kept as it is.
+function bookdata.tidy_maps(D)
+    local kept, ids, paths = {}, {}, {}
+    for _, m in ipairs(bookdata.maps(D)) do
+        if type(m) == "table" and type(m.id) == "string" and type(m.path) == "string"
+            and type(m.w) == "number" and type(m.h) == "number" and m.w > 0 and m.h > 0
+            and not ids[m.id] and not paths[m.path] then
+            ids[m.id], paths[m.path] = true, true
+            kept[#kept + 1] = m
+        end
+    end
+    D.maps = kept
+    for _, p in pairs(D.places or {}) do
+        if type(p) == "table" then
+            if type(p.spots) == "table" then
+                for id, s in pairs(p.spots) do
+                    if not good_spot(s) then p.spots[id] = nil end
+                end
+            end
+            if type(p.spots) ~= "table" or next(p.spots) == nil then p.spots = nil end
+        end
+    end
+end
+
+function bookdata.set_spot(place, id, u, v, how)
+    place.spots = type(place.spots) == "table" and place.spots or {}
+    place.spots[id] = { u = u, v = v, how = how }
+end
+
+function bookdata.clear_spots(D, id)
+    for _, p in pairs(D.places or {}) do
+        if type(p.spots) == "table" then
+            p.spots[id] = nil
+            if next(p.spots) == nil then p.spots = nil end
+        end
+    end
 end
 
 return bookdata

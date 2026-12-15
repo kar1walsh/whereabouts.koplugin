@@ -10,8 +10,8 @@ local _ = require("gettext")
 -- The final check is one request a book and decides what stays on the map: a
 -- stronger model does it. The chapters need a fast one.
 local MODELS = {
-    model = { setting = "gemini_model", default = "gemini-3.5-flash-lite", title = _("Gemini Model") },
-    check = { setting = "gemini_check_model", default = "gemini-3.8-flash", title = _("Final Check Model") },
+    model = { setting = "gemini_model", default = "gemini-3.5-flash-lite", title = _("Model for Scanning") },
+    check = { setting = "gemini_check_model", default = "gemini-3.8-flash", title = _("Model for Checking and Maps") },
 }
 
 return {
@@ -45,18 +45,33 @@ return {
                     callback = function(touchmenu) self:askGemini("key", touchmenu) end,
                 },
                 {
-                    text_func = function() return T(_("Gemini Model: %1"), self:geminiModel()) end,
-                    keep_menu_open = true,
-                    callback = function(touchmenu) self:askGemini("model", touchmenu) end,
-                },
-                {
-                    text_func = function() return T(_("Final Check Model: %1"), self:checkModel()) end,
-                    keep_menu_open = true,
-                    callback = function(touchmenu) self:askGemini("check", touchmenu) end,
+                    text = _("Bold Place Names"),
+                    checked_func = function() return self.settings:isTrue("bold_names") end,
+                    callback = function()
+                        self.settings:saveSetting("bold_names", not self.settings:isTrue("bold_names"))
+                        self.settings:flush()
+                        local view = self.view
+                        if view and view.widget then view.widget:update{ bold_labels = self.settings:isTrue("bold_names") } end
+                    end,
                 },
                 {
                     text_func = function() return self:mapMenuText() end,
                     callback = function() self:mapMenuTap() end,
+                },
+                {
+                    text = _("Gemini Models"),
+                    sub_item_table = {
+                        {
+                            text_func = function() return T(_("Scanning: %1"), self:geminiModel()) end,
+                            keep_menu_open = true,
+                            callback = function(touchmenu) self:askGemini("model", touchmenu) end,
+                        },
+                        {
+                            text_func = function() return T(_("Checking and Maps: %1"), self:checkModel()) end,
+                            keep_menu_open = true,
+                            callback = function(touchmenu) self:askGemini("check", touchmenu) end,
+                        },
+                    },
                 },
             }
         end
@@ -74,7 +89,7 @@ return {
             dialog = InputDialog:new{
                 title = is_key and _("Gemini API Key") or MODELS[what].title,
                 description = is_key
-                    and _("Your own key from Google AI Studio. It is kept in KOReader's settings on this device and sent only to Google.")
+                    and _("Your own key from Google AI Studio. Kept on this device, sent only to Google.")
                     or T(_("Leave empty for %1."), MODELS[what].default),
                 input = is_key and "" or self:geminiModel(what),
                 text_type = is_key and "password" or nil,

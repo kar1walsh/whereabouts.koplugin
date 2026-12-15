@@ -115,8 +115,7 @@ local function connection_error(exit_code, stderr_text, sent)
     elseif exit_code == 28 then -- curl ran out of time
         text = sent and "Gemini took too long to answer." or "Google took too long to answer. Check the Wi-Fi."
     elseif exit_code == 35 or exit_code == 60 then
-        text = "The connection to Google is not secure, so nothing was sent. Check the date and time of this device,"
-            .. " and whether the Wi-Fi asks you to sign in."
+        text = "Not a secure connection, so nothing was sent. Check the date, time and Wi-Fi sign-in."
     else
         text = "The connection to Google was lost."
     end
@@ -192,9 +191,7 @@ local function check_result(code, body, exit_code, stderr_text)
     if code == 200 then
         text = UNREADABLE .. " Check whether the Wi-Fi asks you to sign in." .. NO_TEXT_SENT
     elseif code == 400 or code == 401 or code == 403 then
-        text = "Google did not accept the Gemini API key (HTTP " .. code .. "). Enter it again under Settings"
-            .. " \226\134\146 Gemini; pasting avoids typing mistakes." .. NO_TEXT_SENT
-        if code == 403 and data and type(data.error) == "table" then text = trim(text .. " " .. brief(data.error.message)) end
+        text = "Google didn't accept the API key. Enter it again in Settings \226\134\146 Gemini."
     else
         text = api_error_text(body, code)
     end
@@ -259,14 +256,19 @@ function M.new(opts)
     local exec = opts.exec or os.execute
 
     -- The request body: prompt, with how long the model may think.
-    local function body_of(prompt, thinking)
-        return json.encode({ contents = { { role = "user", parts = { { text = prompt } } } },
+    -- image: { mime, data } sent after the prompt (a book's map picture), or nil.
+    local function body_of(prompt, thinking, image)
+        local parts = { { text = prompt } }
+        if image then
+            parts[2] = { inline_data = { mime_type = image.mime, data = require("whereabouts/b64").encode(image.data) } }
+        end
+        return json.encode({ contents = { { role = "user", parts = parts } },
             generationConfig = { responseMimeType = "application/json", maxOutputTokens = M.MAX_OUTPUT,
                 thinkingConfig = thinking and { thinkingLevel = thinking } or nil } })
     end
 
     -- The same request without curl: it is moved on by poll. Nothing goes to disk.
-    local function launch_net(api_key, model, prompt, thinking)
+    local function launch_net(api_key, model, prompt, thinking, image)
         local seconds = not prompt and CHECK_SECONDS or thinking and THINKING_SECONDS or SECONDS
         local url = "https://generativelanguage.googleapis.com/v1beta/models/" .. tostring(model)
         local headers = { { "Accept", "application/json" }, { "x-goog-api-key", api_key } }
@@ -274,7 +276,7 @@ function M.new(opts)
         if prompt then
             url = url .. ":generateContent"
             headers[#headers + 1] = { "Content-Type", "application/json" }
-            body = body_of(prompt, thinking)
+            body = body_of(prompt, thinking, image)
         end
         local ok, req = pcall(opts.request or net.request, { url = url, method = prompt and "POST" or "GET",
             headers = headers, body = body, seconds = seconds, connect_seconds = 20 })
@@ -284,11 +286,11 @@ function M.new(opts)
     end
 
     -- Sends prompt, or with none only asks whether the key and the model work.
-    local function launch(api_key, model, prompt, thinking)
+    local function launch(api_key, model, prompt, thinking, image)
         if type(api_key) ~= "string" or trim(api_key) == "" then return nil, MISSING_KEY end
         local curl = opts.curl
         if curl == nil then curl = find_curl() end
-        if not curl then return launch_net(api_key, model, prompt, thinking) end
+        if not curl then return launch_net(api_key, model, prompt, thinking, image) end
 
         local base = opts.dir or default_dir()
         sweep_stale(base, opts.list_dir or list_dir)
@@ -319,7 +321,7 @@ function M.new(opts)
             config[#config + 1] = "header = " .. curl_config_quote("Content-Type: application/json")
             config[#config + 1] = "header = " .. curl_config_quote("Expect:")
             config[#config + 1] = "data-binary = " .. curl_config_quote("@" .. job.body)
-            ok, werr = write_file(job.body, body_of(prompt, thinking))
+            ok, werr = write_file(job.body, body_of(prompt, thinking, image))
         end
         config[#config + 1] = "url = " .. curl_config_quote(url)
         config[#config + 1] = ""
@@ -356,9 +358,10 @@ function M.new(opts)
 
     -- thinking: how long the model may think ("low"), or nil for its own default.
     -- Models before Gemini 3 refuse the setting, so they are not given it.
-    function client:start(api_key, model, prompt, thinking)
+    -- image: { mime, data } (raw bytes) to send with the prompt, or nil.
+    function client:start(api_key, model, prompt, thinking, image)
         local version = tonumber(tostring(model):match("^gemini%-(%d+)"))
-        return launch(api_key, model, tostring(prompt), version and version >= 3 and thinking or nil)
+        return launch(api_key, model, tostring(prompt), version and version >= 3 and thinking or nil, image)
     end
 
     -- Asks Google about the model with this key: no book text goes with it.

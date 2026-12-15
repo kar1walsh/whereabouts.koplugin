@@ -8,12 +8,15 @@ local _ = require("gettext")
 
 local listing = require("whereabouts/listing")
 local viewmodel = require("whereabouts/viewmodel")
+local bookmap = require("whereabouts/bookmap")
 
 local HEADINGS = {
     towns = _("Cities and Towns"),
     areas = _("Countries and Regions"),
     nature = _("Rivers, Seas and Nature"),
     others = _("Other Places"),
+    on_other_maps = _("On Other Maps"),
+    not_on_map = _("Not on the Map"),
 }
 
 local SCOPES = {
@@ -37,7 +40,26 @@ return {
             local pins = self:addSymbols(D, viewmodel.book_map(D, at))
             local page = viewmodel.page_mentions(D, at, text or "")
             local shown = viewmodel.counted(D, at, pins, page, self.list_scope or "book")
-            return listing.rows(shown, self.pack.fold.fold, self:listByKind()), #pins > 0
+            -- Places the map in use cannot show go last, under their own headings:
+            -- those another map shows, then those no map shows.
+            local map_id = self:mapInUse(D)
+            local placed, other, off = {}, {}, {}
+            for _i, pin in ipairs(shown) do
+                local list = bookmap.position(D, pin.place, map_id) and placed
+                    or bookmap.home(D, D.places[pin.place.key] or pin.place) and other or off
+                list[#list + 1] = pin
+            end
+            local rows = listing.rows(placed, self.pack.fold.fold, self:listByKind())
+            for _i, part in ipairs({ { "on_other_maps", other }, { "not_on_map", off } }) do
+                if part[2][1] then
+                    rows[#rows + 1] = { group = part[1] }
+                    local order = self:listByKind() == "story" and "story" or false
+                    for _j, row in ipairs(listing.rows(part[2], self.pack.fold.fold, order)) do
+                        if not row.group then rows[#rows + 1] = row end
+                    end
+                end
+            end
+            return rows, #pins > 0
         end
 
         -- The filter over the list, and what to say when nothing is left.
@@ -54,7 +76,8 @@ return {
         end
 
         function Whereabouts:listByKind()
-            return self.settings:readSetting("list_by_kind") == true
+            local order = self.settings:readSetting("list_by_kind")
+            return (order == true or order == "story") and order or false
         end
 
         function Whereabouts:openList()
@@ -120,6 +143,9 @@ return {
 
         -- The map of the whole book, on the place tapped.
         function Whereabouts:showFromList(pin)
+            local D = self:getBook()
+            local shown = bookmap.pins(D, { pin }, self:mapInUse(D))[1]
+            if not shown then return self:showPlaceCard(pin) end -- not on this map
             if self.list then UIManager:close(self.list) end
             if self.view and self.view.kind == "book" then
                 self.view.scope = "book"
@@ -127,7 +153,7 @@ return {
             else
                 self:openMap("book")
             end
-            if self.view and self.view.widget then self.view.widget:goTo(pin.place, pin.symbol) end
+            if self.view and self.view.widget then self.view.widget:goTo(shown.place, pin.symbol) end
         end
     end,
 }

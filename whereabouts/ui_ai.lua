@@ -176,7 +176,7 @@ return {
             end
             local C = self:chapters()
             if not C:supported() then
-                info(_("This kind of file cannot be scanned. EPUB books can. Show on Map still works."))
+                info(_("Only EPUB books can be scanned. Show on Map still works."))
                 return
             end
             if self:geminiKey() == "" then
@@ -187,7 +187,7 @@ return {
             local D, n = self:getBook(), C:count()
             if not self.book_settings then -- see bookProblem
                 local _dir, file = self:bookFile()
-                info(T(_("Nothing was sent: results could not be saved for this book, because Whereabouts cannot read its saved places. To start again, close the book, then rename or delete this file:\n\n%1"),
+                info(T(_("Nothing was sent: this book's saved places can't be read. To start again, close the book, then rename or delete:\n\n%1"),
                     file or "whereabouts.lua"))
                 return
             end
@@ -221,7 +221,7 @@ return {
             local todo, again = self:aiTodo(D, scope, n, ch)
             if not todo[1] then
                 UIManager:show(ConfirmBox:new{
-                    text = _("Check the places found so far? Gemini looks at them all together and takes off what is not a place in this book.\n\nTheir names and short quotes are sent to Google Gemini, in 1 request."),
+                    text = _("Check the places found so far?\n\n1 request."),
                     ok_text = _("Check"),
                     ok_callback = function()
                         UIManager:nextTick(function() self:guarded("aiStart", scope, todo, false, 0) end)
@@ -245,8 +245,7 @@ return {
             local low, top = math.max(1, est.low) + last, high + last
             local range = low < top and T(_("%1 to %2 requests"), low, top)
                 or (top == 1 and _("1 request") or T(_("%1 requests"), top))
-            lines[2] = scope == "chapter" and T(_("The chapter's text is sent to Google Gemini, in about %1."), range)
-                or T(_("The book's text is sent to Google Gemini, in about %1. You can keep reading."), range)
+            lines[2] = T(_("About %1."), range)
             UIManager:show(ConfirmBox:new{
                 text = table.concat(lines, "\n\n"),
                 ok_text = _("Scan"),
@@ -449,7 +448,11 @@ return {
                     if main then ctx.main, ctx.countries, ctx.n = main, weights, total end
                 end
                 local candidates, options = ai_prompt.candidates(results, D.edits.removed, ctx)
+                local kind = D.kind_source and bookdata.kind(D) or nil
+                -- A fictional world has no use for the real world's places of the same names.
+                if kind == "invented" then candidates, options = {}, {} end
                 local args = self:aiBook(run)
+                args.kind = kind
                 args.candidates, args.parts = candidates, {}
                 for i, p in ipairs(with_text) do
                     args.parts[i] = { ch = p.ch, title = self:chapters():title(p.ch), text = p.text }
@@ -531,7 +534,7 @@ return {
             run.busy = (run.busy or 0) + 1
             if run.busy > BUSY_TRIES then
                 rest(run)
-                return self:aiStop(run, T(_("Google's service is busy. Whereabouts tried %1 more times, a minute apart."), BUSY_TRIES), true)
+                return self:aiStop(run, T(_("Google is busy, even after %1 more tries."), BUSY_TRIES), true)
             end
             run.waiting = true
             self:aiLater(run, BUSY_WAIT, "aiAgain")
@@ -659,11 +662,13 @@ return {
             text = self:withoutKey(text)
             -- A connection error ends with the connection's own words, without a full stop.
             if not text:find("[%.%?!]%s*$") then text = text .. "." end
-            if resume and run.checking then
-                text = text .. " " .. _("The places found are kept. Choose Finish Scan to check them.")
+            if resume and run.scope == "labels" then
+                text = text .. " " .. _("Choose Pin Places on the Maps to try again.")
+            elseif resume and run.checking then
+                text = text .. " " .. _("The places found are kept. Choose Check Places Found to check them.")
             elseif resume and run.scope == "book" then
                 local n = self:chapters():count()
-                text = text .. " " .. T(_("%1 of %2 chapters are done. Choose Scan Book to carry on."),
+                text = text .. " " .. T(_("%1 of %2 chapters done. Choose Scan Book for Places to carry on."),
                     bookdata.ai_done(run.D, n), n)
             elseif resume then
                 text = text .. " " .. _("Choose Scan This Chapter to try again.")
@@ -688,19 +693,28 @@ return {
             local missed = (run.unanswered or 0) + (run.unread or 0)
             if missed > 0 then
                 text = text .. "\n\n" .. (run.scope == "book"
-                    and T(N_("1 chapter could not be scanned. Choose Scan Book to try it again.",
-                        "%1 chapters could not be scanned. Choose Scan Book to try them again.", missed), missed)
-                    or _("Gemini gave no answer for this chapter. Choose Scan This Chapter to try again."))
+                    and T(N_("1 chapter could not be scanned. Choose Scan Book for Places to try it again.",
+                        "%1 chapters could not be scanned. Choose Scan Book for Places to try them again.", missed), missed)
+                    or _("No answer for this chapter. Choose Scan This Chapter to try again."))
+            end
+            self:refreshView()
+            -- The book's own map: offered once for a fictional world; its labels
+            -- are read only if the reader says so. One box says it all, so no
+            -- message is left lying over the map's picture.
+            if run.scope == "book" then
+                -- New places: every map is read again when the reader agrees.
+                for _i, m in ipairs(require("whereabouts/bookdata").maps(run.D)) do m.read = false end
+                if self:offerBookMap(run.D, text) then return end
+                if require("whereabouts/bookmap").active(run.D) then return self:askReadLabels(text) end
             end
             info(text)
-            self:refreshView()
         end
 
         -- Menu ----------------------------------------------------------------
 
         function Whereabouts:aiMenuText(scope)
             local run = self.ai
-            local plain = scope == "book" and _("Scan Book") or _("Scan This Chapter")
+            local plain = scope == "book" and _("Scan Book for Places") or _("Scan This Chapter")
             if run and run.scope == scope then
                 if scope == "chapter" then return _("Scanning This Chapter, Tap to Stop") end
                 if run.waiting then return _("Google Is Busy, Trying Again Soon, Tap to Stop") end
@@ -715,8 +729,8 @@ return {
                 return bookdata.ai_done(self:getBook(), C:count()), C:count()
             end)
             if not ok or done == 0 then return plain end
-            if done >= n then return self:aiUnchecked(self:getBook()) and _("Finish Scan") or _("Scan Book Again") end
-            return T(_("Scan Book (%1 of %2 Done)"), done, n)
+            if done >= n then return self:aiUnchecked(self:getBook()) and _("Check Places Found") or _("Scan Again") end
+            return T(_("Scan Book for Places (%1 of %2 Done)"), done, n)
         end
 
         function Whereabouts:aiMenuTap(scope)

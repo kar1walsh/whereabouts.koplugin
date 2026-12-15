@@ -16,15 +16,15 @@ local POLL = 2       -- seconds between looks at the download
 local SLICE = 0.08   -- seconds of unpacking at a time
 local PAUSE = 0.02
 
-local CARRY_ON = _("What has been downloaded is kept. Choose Download Map under Settings to carry on.")
+local CARRY_ON = _("The download so far is kept. Choose Download World Map under Settings to carry on.")
 local PROBLEMS = {
     offline = _("The map could not be reached. Check the Wi-Fi.") .. " " .. CARRY_ON,
     lost = _("The connection was lost.") .. " " .. CARRY_ON,
     insecure = _("The connection is not secure, so the map was not downloaded. Check the date and time of this device, and whether the Wi-Fi asks you to sign in."),
     gone = _("The map could not be downloaded from its address. Try again later, or look for a newer version of Whereabouts."),
-    full = _("There is not enough free space for the map. Free some space, then choose Download Map under Settings again."),
-    damaged = _("The downloaded map was damaged and has been removed. Choose Download Map under Settings to try again."),
-    install = _("The new map could not be put in place. Restart KOReader, then choose Download Map under Settings again."),
+    full = _("There is not enough free space for the map. Free some space, then choose Download World Map under Settings again."),
+    damaged = _("The downloaded map was damaged and has been removed. Choose Download World Map under Settings to try again."),
+    install = _("The new map could not be put in place. Restart KOReader, then choose Download World Map under Settings again."),
 }
 
 local function info(text) UIManager:show(InfoMessage:new{ text = text }) end
@@ -55,15 +55,15 @@ return {
         function Whereabouts:mapMenuText()
             local run, files = self.map_run, self:mapDownload()
             if run then
-                if run.unpacking then return _("Unpacking the Map…") end
-                return T(_("Downloading Map: %1%"), percent(files.progress()))
+                if run.unpacking then return _("Unpacking the World Map…") end
+                return T(_("Downloading World Map: %1%"), percent(files.progress()))
             end
             local here, size = self:mapVersion(), megabytes(files.map.bytes)
-            if here and not map_download.older(here, files.map.version) then return T(_("Map: %1 (Up to Date)"), here) end
+            if here and not map_download.older(here, files.map.version) then return T(_("World Map: %1 (Up to Date)"), here) end
             local part = files.progress()
-            if part > 0 then return T(_("Download Map (%1% Done)"), percent(part)) end
-            if here then return T(_("Update Map (%1 MB)"), size) end
-            return T(_("Download Map (%1 MB)"), size)
+            if part > 0 then return T(_("Download World Map (%1% Done)"), percent(part)) end
+            if here then return T(_("Update World Map (%1 MB)"), size) end
+            return T(_("Download World Map (%1 MB)"), size)
         end
 
         -- why (optional): what to say first.
@@ -116,7 +116,7 @@ return {
             local run = {}
             self.map_run = run
             UIManager:preventStandby()
-            info(_("The map is downloading. You can keep reading: Whereabouts tells you when it is ready. Progress is under Settings."))
+            info(_("The map is downloading. Keep reading; you'll be told when it's ready."))
             self:mapLater(run, files.poll_seconds or POLL, "mapPoll")
         end
 

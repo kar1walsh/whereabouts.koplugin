@@ -2,7 +2,8 @@
 -- MapWidget:new{ source = T, pins = {...}, center = {lon, lat}, zoom = z, title = string,
 --                views = { { text = s, current = bool, empty = bool, callback = fn }, ... }, focus = {...},
 --                home = { lon =, lat = }, fit_zoom = z,
---                on_pin_tap = fn(pin), on_hold = fn(lon, lat), on_close = fn }
+--                on_pin_tap = fn(pin), on_hold = fn(lon, lat), on_close = fn, wrap = bool }
+-- wrap false: the map is a book's map picture (pictiles.lua), not repeated sideways.
 -- With center nil the view fits the pins of focus, or all of them without it, no
 -- closer than fit_zoom. The + button goes to home, until the reader moves the map.
 -- views: the switch in the bar; empty ones are grey. With views the title is in the map's
@@ -66,6 +67,9 @@ local MapWidget = InputContainer:extend{
     moved = false, -- the reader has dragged the map
     on_pin_tap = nil,
     on_hold = nil,
+    hide_pins = false, -- the reader has hidden the places to see the map's own names
+    on_pins_toggle = nil, -- (hidden) after the reader hides or shows them
+    bold_labels = false,
     on_close = nil,
     covers_fullscreen = true,
     dithered = true, -- greyscale tiles: ask UIManager for dithered refreshes
@@ -99,7 +103,7 @@ function MapWidget:init()
     if center then
         self:_setView(center.lon or center[1], center.lat or center[2],
             self.zoom or self.source.min_zoom)
-    elseif not self:_fitPins(self.focus or self.pins, self.fit_zoom) then
+    elseif not self:_fitView() then
         self:_setView(0, 0, WORLD_ZOOM)
     end
     self:_render()
@@ -136,6 +140,7 @@ function MapWidget:_layout()
     local map_range = Geom:new{ x = 0, y = 0, w = self.map_w, h = self.map_h }
     self.ges_events = {
         Tap = { GestureRange:new{ ges = "tap", range = map_range } },
+        TapKey = { GestureRange:new{ ges = "tap", range = Geom:new{ x = 0, y = self.map_h, w = self.map_w, h = self.key_h } } },
         Hold = { GestureRange:new{ ges = "hold", range = map_range } },
         Swipe = { GestureRange:new{ ges = "swipe", range = map_range } },
         Pinch = { GestureRange:new{ ges = "pinch", range = map_range } },
@@ -155,21 +160,22 @@ function MapWidget:_layout()
 end
 
 function MapWidget:_bar()
+    -- Left: Maps, Fit All, List. Middle: Page/Chapter/Book. Right: zoom, then Close.
+    local left = { { icon = "target", callback = function() self:fitAll() end } }
+    if self.on_maps then table.insert(left, 1, { icon = "maps", callback = self.on_maps }) end
+    if self.views and self.on_list then left[#left + 1] = { icon = "list", callback = self.on_list } end
     local right = {
-        { icon = "target", callback = function() self:fitAll() end },
+        { icon = "minus", callback = function() self:zoomBy(-1) end },
+        { icon = "plus", callback = function() self:zoomIn() end },
         { icon = "cross", callback = function() self:onClose() end },
     }
-    if self.views and self.on_list then table.insert(right, 2, { icon = "list", callback = self.on_list }) end
     return MapBar:new{
         width = self.screen_w,
         height = self.bar_h,
         y = self.map_h + self.key_h,
         views = self.views,
         title = self.title,
-        left = {
-            { icon = "minus", callback = function() self:zoomBy(-1) end },
-            { icon = "plus", callback = function() self:zoomIn() end },
-        },
+        left = left,
         right = right,
     }
 end
@@ -184,13 +190,35 @@ end
 -- Wraps x around the world and keeps the view inside the world vertically.
 function MapWidget:_constrain()
     local world = geo.TILE * 2 ^ self.z
-    self.cx = geo.wrap_x(self.cx, self.z)
+    if self.wrap == false then
+        -- The picture stays on screen: centred when it is narrower than the screen.
+        if self.map_w >= world then
+            self.cx = world / 2
+        else
+            local half = self.map_w / 2
+            self.cx = math.max(half, math.min(world - half, self.cx))
+        end
+    else
+        self.cx = geo.wrap_x(self.cx, self.z)
+    end
     if self.map_h >= world then
         self.cy = world / 2
     else
         local half = self.map_h / 2
         self.cy = math.max(half, math.min(world - half, self.cy))
     end
+end
+
+-- Where the map opens: all of a book's map, otherwise the focus or the pins.
+function MapWidget:_fitView()
+    if self.source.whole_view then
+        self.moved = false
+        local s = self.source
+        self:_setView(0, 0, require("whereabouts/picgeo").whole_zoom(s.w, s.h, self.map_w, self.map_h,
+            s.min_zoom, s.max_zoom))
+        return true
+    end
+    return self:_fitPins(self.focus or self.pins, self.fit_zoom)
 end
 
 -- Fits the view to pins, no closer than max_zoom. False when there are none.
@@ -260,10 +288,11 @@ function MapWidget:_labelWidget(text, symbol)
     local style = LETTERING[symbol] or PLAIN
     local face = style.italic and Font:getFace("noto/NotoSans-Italic.ttf", style.size) or Font:getFace("cfont", style.size)
     local max_width = math.floor(self.map_w / (style.spaced and 2 or 3))
-    local tw = TextWidget:new{ text = style.spaced and spaced(text) or text, face = face, bold = style.bold, max_width = max_width }
+    local bold = style.bold or self.bold_labels
+    local tw = TextWidget:new{ text = style.spaced and spaced(text) or text, face = face, bold = bold, max_width = max_width }
     if style.spaced and tw:isTruncated() then
         tw:free()
-        tw = TextWidget:new{ text = text, face = face, bold = style.bold, max_width = max_width }
+        tw = TextWidget:new{ text = text, face = face, bold = bold, max_width = max_width }
     end
     return tw
 end
@@ -313,6 +342,8 @@ local KEY = { capital = _("Capital"), city = _("City"), town = _("Town"), nature
     historic = _("Historic"), river = _("River"), other = _("Other") }
 
 local function approximate(pin)
+    -- On a book's own map its fictional places are where the map draws them.
+    if pin.place.on_book_map then return pin.place.approximate end
     return pin.place.fictional or pin.place.approximate
 end
 
@@ -340,6 +371,16 @@ function MapWidget:_paintKey(bb, x, y)
     bb:paintRect(x, y, self.map_w, self.key_h, Blitbuffer.COLOR_WHITE)
     bb:paintRect(x, y, self.map_w, Screen:scaleBySize(1), Blitbuffer.COLOR_BLACK)
     local items, pad = self:_keyItems(), self.label_pad
+    local box = self:_switchBox()
+    local width_left, left = self.map_w - box.w, x + box.w
+    self:_paintSwitch(bb, x, y, box)
+    if self.hide_pins then
+        local tw = TextWidget:new{ text = _("Places hidden"), face = Font:getFace("cfont", 13) }
+        local size = tw:getSize()
+        tw:paintTo(bb, left + math.floor((width_left - size.w) / 2), y + math.floor(self.key_h * 0.6) - math.floor(size.h / 2))
+        tw:free()
+        return
+    end
     if #items == 0 then return end
     -- Smaller letters and markers when the line is too long.
     for size = 13, 8, -1 do
@@ -350,9 +391,9 @@ function MapWidget:_paintKey(bb, x, y)
             item.w = 2 * outer + pad + item.tw:getSize().w
             width = width + item.w
         end
-        local gap = math.min(4 * pad, math.floor((self.map_w - width) / (#items + 1)))
+        local gap = math.min(4 * pad, math.floor((width_left - width) / (#items + 1)))
         if gap >= pad or size == 8 then
-            local at = x + math.floor((self.map_w - width - gap * (#items - 1)) / 2)
+            local at = left + math.floor((width_left - width - gap * (#items - 1)) / 2)
             local mid = y + math.floor(self.key_h * 0.6)
             for _i, item in ipairs(items) do
                 mapsymbols.draw(bb, item[2], at + outer, mid, r, 0, item[3])
@@ -372,7 +413,7 @@ function MapWidget:_render()
     local bb = self.map_bb
     bb:fill(Blitbuffer.COLOR_WHITE)
 
-    for _, t in ipairs(tilesource.visible_tiles(self.cx, self.cy, self.map_w, self.map_h, self.z)) do
+    for _, t in ipairs(tilesource.visible_tiles(self.cx, self.cy, self.map_w, self.map_h, self.z, self.wrap == false)) do
         local tile = self.source:tile(self.z, t.x, t.y)
         if tile then bb:blitFrom(tile, t.dx, t.dy) end
     end
@@ -388,6 +429,10 @@ function MapWidget:_render()
         local px, py = geo.project(lon, lat, self.z)
         local sy = math.floor(py - top + 0.5)
         local sx = math.floor(px - left + 0.5)
+        if self.wrap == false then -- one picture, one copy
+            if sx + margin >= 0 and sx - margin < self.map_w and sy + margin >= 0 and sy - margin < self.map_h then fn(sx, sy) end
+            return
+        end
         sx = sx - math.floor((sx + margin) / world) * world -- leftmost copy not left of the screen
         while sx - margin < self.map_w do
             if sy + margin >= 0 and sy - margin < self.map_h then fn(sx, sy) end
@@ -413,7 +458,7 @@ function MapWidget:_render()
         end
         return false
     end
-    for _, pin in ipairs(self.sorted_pins) do
+    for _, pin in ipairs(self.hide_pins and {} or self.sorted_pins) do
         local area = symbols.AREA[pin.symbol] or false
         each_copy(pin.place.lon, pin.place.lat, outer, function(sx, sy)
             -- A pin that touches one named more often belongs to it, until
@@ -486,6 +531,40 @@ function MapWidget:_render()
     end
 end
 
+-- Hides the places, or shows them again.
+function MapWidget:togglePins()
+    self.hide_pins = not self.hide_pins
+    if self.on_pins_toggle then self.on_pins_toggle(self.hide_pins) end
+    self:_refresh()
+    return true
+end
+
+-- A small on/off switch labelled Places at the right end of the key line.
+function MapWidget:_switchBox()
+    local tw = TextWidget:new{ text = _("Places"), face = Font:getFace("cfont", 13) }
+    local pad = self.label_pad
+    local sw_h = math.floor(self.key_h * 0.6)
+    local sw_w = 2 * sw_h
+    local w = tw:getSize().w + pad + sw_w + 2 * pad
+    -- At the left end of the key line: the right end is just above Close.
+    return { x = 0, w = w, tw = tw, sw_w = sw_w, sw_h = sw_h, pad = pad }
+end
+
+function MapWidget:_paintSwitch(bb, x, y, box)
+    local pad, line = box.pad, Screen:scaleBySize(1)
+    local mid = y + math.floor(self.key_h * 0.55)
+    local tx = x + box.x + pad
+    box.tw:paintTo(bb, tx, mid - math.floor(box.tw:getSize().h / 2))
+    local sx = tx + box.tw:getSize().w + pad
+    local sy, r = mid - math.floor(box.sw_h / 2), math.floor(box.sw_h / 2)
+    local on = not self.hide_pins
+    bb:paintRoundedRect(sx, sy, box.sw_w, box.sw_h, Blitbuffer.COLOR_BLACK, r)
+    if not on then bb:paintRoundedRect(sx + line, sy + line, box.sw_w - 2 * line, box.sw_h - 2 * line, Blitbuffer.COLOR_WHITE, r - line) end
+    local kx = on and sx + box.sw_w - r or sx + r
+    bb:paintCircle(kx, mid, r - 2 * line, on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK)
+    box.tw:free()
+end
+
 function MapWidget:_refresh()
     self:_render()
     UIManager:setDirty(self, "ui")
@@ -494,6 +573,7 @@ end
 -- Actions --------------------------------------------------------------------
 
 function MapWidget:zoomBy(dz)
+    dz = dz * (self.source.zoom_step or 1)
     -- Out to one whole world, not several side by side.
     local least = self.source.min_zoom
     while geo.TILE * 2 ^ (least + 1) <= math.max(self.map_w, self.map_h) do least = least + 1 end
@@ -519,7 +599,7 @@ end
 -- The + button.
 function MapWidget:zoomIn()
     if not self.home or self.moved then return self:zoomBy(1) end
-    self:_setView(self.home.lon, self.home.lat, math.max(self.z + 1, HOME_ZOOM))
+    self:_setView(self.home.lon, self.home.lat, math.max(self.z + (self.source.zoom_step or 1), HOME_ZOOM))
     self:_refresh()
     return true
 end
@@ -527,7 +607,8 @@ end
 -- The target button: where the map opens, or when it is there already, every pin.
 function MapWidget:fitAll()
     local x, y, z = self.cx, self.cy, self.z
-    if self.focus then self:_fitPins(self.focus, self.fit_zoom) end
+    if self.source.whole_view then self:_fitView()
+    elseif self.focus then self:_fitPins(self.focus, self.fit_zoom) end
     if self.cx == x and self.cy == y and self.z == z then self:_fitPins(self.pins) end
     self:_refresh()
     return true
@@ -546,11 +627,12 @@ function MapWidget:update(args)
     end
     if args.views ~= nil then self.views = args.views or nil end
     if args.views ~= nil or args.title ~= nil then self:_layout() end
+    if args.bold_labels ~= nil then self.bold_labels = args.bold_labels end
     for _i, field in ipairs({ "focus", "home", "fit_zoom" }) do
         if args[field] ~= nil then self[field] = args[field] or nil end
     end
     if args.refit then
-        if not self:_fitPins(self.focus or self.pins, self.fit_zoom) then self:_setView(0, 0, WORLD_ZOOM) end
+        if not self:_fitView() then self:_setView(0, 0, WORLD_ZOOM) end
     else
         self:_constrain()
     end
@@ -605,6 +687,14 @@ function MapWidget:onHold(_, ges)
     local py = math.max(0, math.min(world, self.cy - self.map_h / 2 + ges.pos.y))
     local lon, lat = geo.unproject(px, py, self.z)
     self.on_hold(lon, lat)
+    return true
+end
+
+-- Taps on the switch at the end of the key line hide or show the places.
+function MapWidget:onTapKey(_, ges)
+    local box = self:_switchBox()
+    box.tw:free()
+    if ges.pos.x <= box.x + box.w then return self:togglePins() end
     return true
 end
 

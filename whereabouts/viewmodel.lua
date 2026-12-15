@@ -9,6 +9,38 @@ local names_in = require("whereabouts/names_in")
 
 local viewmodel = {}
 
+-- Little words left lower case inside a name: "Isle of the Faces".
+local SMALL = {}
+for w in ("of the and in on upon by at to a an de la le du des di da von van der den al el y"):gmatch("%S+") do
+    SMALL[w] = true
+end
+
+-- A place name as shown: each word starts with a capital letter, apart from
+-- little words inside it. Letters after the first and words joined by hyphens
+-- stay as written. Accented first letters (é, ø, î…) get capitals too.
+function viewmodel.capitalised(text)
+    if type(text) ~= "string" then return text end
+    local i = 0
+    return (text:gsub("%S+", function(word)
+        i = i + 1
+        local bare = word:gsub("^[\"'(%[]+", ""):lower()
+        if i > 1 and SMALL[bare] then return word end
+        -- Skip opening quotes and brackets before the first letter.
+        local lead, rest = "", word
+        while true do
+            local q = rest:match("^[\"'(%[]") or rest:match("^\226\128[\152\156]")
+            if not q then break end
+            lead, rest = lead .. q, rest:sub(#q + 1)
+        end
+        -- Accented letters à to þ (UTF-8 C3 A0–BE, not ÷) are 32 below as capitals.
+        local b1, b2 = rest:byte(1, 2)
+        if b1 == 0xC3 and b2 and b2 >= 0xA0 and b2 <= 0xBE and b2 ~= 0xB7 then
+            return lead .. string.char(0xC3, b2 - 0x20) .. rest:sub(3)
+        end
+        return lead .. rest:gsub("^[a-z]", string.upper)
+    end))
+end
+
 -- One pin per place, in order of first mention, labelled as first written.
 function viewmodel.pins(D, mentions)
     local by_key, pins = {}, {}
@@ -17,7 +49,7 @@ function viewmodel.pins(D, mentions)
         if place then
             local pin = by_key[m.key]
             if not pin then
-                pin = { place = place, count = 0, label = m.text }
+                pin = { place = place, count = 0, label = viewmodel.capitalised(m.text) }
                 by_key[m.key] = pin
                 pins[#pins + 1] = pin
             end
@@ -29,6 +61,11 @@ function viewmodel.pins(D, mentions)
                 pin.count = pin.count + math.max(1, tonumber(m.times) or 1)
             end
             pin.last = m
+            -- Where the place first comes up in the book, for the story order.
+            local first = pin.first
+            if tonumber(m.ch) and (not first or m.ch < first.ch or m.ch == first.ch and (m.off or 0) < (first.off or 0)) then
+                pin.first = { ch = m.ch, off = m.off or 0 }
+            end
         end
     end
     return pins
@@ -43,9 +80,20 @@ for w in ([[division regiment battalion brigade infantry cavalry platoon squadro
     NOT_PLACES[w] = true
 end
 
+-- A bare compass direction ("East", "south-west") is where someone went, not
+-- a place; "the North" is left alone, as a story's region can be called that.
+local function direction(name)
+    local a, b = name:match("^(%a+)[%s%-]*(%a*)$")
+    local main = { north = true, south = true, east = true, west = true }
+    if not a or not main[a] then return false end
+    return b == "" or (a == "north" or a == "south") and (b == "east" or b == "west")
+end
+
 function viewmodel.not_a_place(place)
-    if not place.ai or place.fictional then return false end
+    if not place.ai then return false end
     local name = (place.name or ""):lower()
+    if direction(name) then return true end
+    if place.fictional then return false end
     if name:find("military unit", 1, true) or name:find("helicopter", 1, true) or name:find("aircraft", 1, true)
         or name:find("^boeing ") then return true end
     return NOT_PLACES[name:match("^[^,%(]*"):match("(%a+)%s*$") or ""] == true
@@ -89,7 +137,7 @@ function viewmodel.book_map(D, at)
         local key = bookdata.choice(D, norm)
         if key and not known[key] then
             known[key] = true
-            pins[#pins + 1] = { place = D.places[key], count = 0, label = D.places[key].name }
+            pins[#pins + 1] = { place = D.places[key], count = 0, label = viewmodel.capitalised(D.places[key].name) }
         end
     end
     return pins

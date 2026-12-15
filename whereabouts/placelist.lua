@@ -64,7 +64,7 @@ function PlaceList:_layout()
     end
     self.bar = MapBar:new{
         width = self.w, height = self.bar_h, y = self.h - self.bar_h,
-        views = { kind(_("A–Z"), false), kind(_("By Kind"), true) },
+        views = { kind(_("A–Z"), false), kind(_("By Kind"), true), kind(_("In Story Order"), "story") },
         left = { { icon = "back", off = self.page <= 1, callback = function() self:onPrevPage() end } },
         right = { { icon = "forward", off = self.page >= #self.pages, callback = function() self:onNextPage() end } },
     }

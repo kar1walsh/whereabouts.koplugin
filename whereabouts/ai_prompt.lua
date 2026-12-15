@@ -24,15 +24,16 @@ Rules:
 - Give a place its whole name. When a listed name is only part of it ("Rock" in "Castle Rock"), reject the listed name and add the whole one.
 - For every accepted place, first say from your own knowledge what and where it is: "type" (town, region, country, river, lake, mountain, island, site or other; a state or county is a region), modern name, country, latitude and longitude. For a river, give a point on it near the events.
 - Only then compare the list. "pick" is the id of the listed place of that type at that position, or null. The list is made by matching names and often lacks the right place: null is a good answer, a near miss is not.
-- If the place is fictional, set "fictional" to true and give as "anchor" a real place that the text itself puts it near, with that real place's country, latitude and longitude. If the text gives none, use "unresolved".
+- If the place is fictional, set "fictional" to true and give as "anchor" the place that the text itself puts it near: a real place, with that real place's country, latitude and longitude; or, in a fictional world, another place of the story, with null country, latitude and longitude. If the text gives none, use "unresolved", except in a fictional world, where the place is accepted with a null anchor.
 - A character whose name looks like a place is not a place: reject it. This goes for every part of a person's name or nickname, even when that part is also a town: in "Dallas Winston" or "Memphis Slim" there is no city.
 - A people, tribe or nationality is not a place: reject it when the text means the people ("the Mohawk", "a Seneca guide"), even if a town, state or river has the same name. Do not invent a homeland for it.
 - A military unit, vehicle, aircraft, ship, brand, company, newspaper, magazine, holiday, event or title of a story or song is not a place: reject it, even when it is named after one. A base, camp, headquarters, hotel or street is a place.
-- "book" gives the story's broad setting and period in a few words, or null if unknown.]]
+- "book" gives the story's broad setting and period in a few words, or null if unknown.
+- "world" says where the story is set: "real" (the real world), "real_invented" (the real world, with fictional towns or places in it), or "invented" (a fictional world, such as Middle-earth or an imaginary island).]]
 
 local REPLY_FORMAT = [[
 Reply with JSON only, no other text:
-{"book":{"setting":"<text or null>","period":"<text or null>"},
+{"book":{"setting":"<text or null>","period":"<text or null>","world":"real|real_invented|invented"},
 "places":[{"ch":<chapter number>,"name":"<as written>","verdict":"accept","quote":"<exact passage>",
 "type":"<type>","modern_name":"<name or null>","country":"<ISO 3166 two-letter code>",
 "lat":<number>,"lon":<number>,"pick":"<id or null>","fictional":false,"anchor":"<real place or null>"},
@@ -143,7 +144,9 @@ local function candidate_line(c)
 end
 
 local function placed_line(p)
-    local s = string.format("%s (%.2f, %.2f)", p.name, p.lat, p.lon)
+    -- A fictional world's places have no position until the book's map gives one.
+    local s = p.lat and p.lon and string.format("%s (%.2f, %.2f)", p.name, p.lat, p.lon)
+        or (p.name or "?") .. " (fictional, no position)"
     if p.label and p.label ~= p.name then s = p.label .. " = " .. s end
     if p.fictional then
         s = s .. ", fictional"
@@ -174,6 +177,7 @@ function ai_prompt.build(args)
     add(RULES)
     add("")
 
+    if args.kind == "invented" then add("The story is set in a fictional world.") end
     if args.setting then add("Setting so far: " .. args.setting) end
     if args.period then add("Period so far: " .. args.period) end
     local placed = args.placed or {}

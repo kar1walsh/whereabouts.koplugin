@@ -10,8 +10,9 @@ local TILE_SQL = "SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column
 
 -- Tiles covering a w x h view centred on world pixel (center_px, center_py) at zoom z.
 -- Returns { {x, y, dx, dy} }: x wrapped modulo 2^z, rows outside the world omitted,
--- dx/dy the screen position of the tile's top-left corner.
-function M.visible_tiles(center_px, center_py, w, h, z)
+-- dx/dy the screen position of the tile's top-left corner. nowrap: columns outside
+-- the world are omitted too (a book's map picture is not repeated sideways).
+function M.visible_tiles(center_px, center_py, w, h, z, nowrap)
     local n = 2 ^ z
     local size = M.TILE
     local left = math.floor(center_px - w / 2)
@@ -20,7 +21,7 @@ function M.visible_tiles(center_px, center_py, w, h, z)
     for ty = math.floor(top / size), math.floor((top + h - 1) / size) do
         if ty >= 0 and ty < n then
             for tx = math.floor(left / size), math.floor((left + w - 1) / size) do
-                out[#out + 1] = { x = tx % n, y = ty, dx = tx * size - left, dy = ty * size - top }
+                if not nowrap or (tx >= 0 and tx < n) then out[#out + 1] = { x = tx % n, y = ty, dx = tx * size - left, dy = ty * size - top } end
             end
         end
     end
@@ -43,6 +44,7 @@ end
 
 local T = {}
 T.__index = T
+M.Cache = T -- the tile cache, for other sources (pictiles.lua)
 
 -- Upper bound on the tiles visible_tiles returns for a w x h view.
 function M.max_visible(w, h)

@@ -184,6 +184,10 @@ end
 local function locate(rec, norm, ctx)
     if rec.fictional then
         local anchor = anchor_of(rec, ctx)
+        -- In a fictional world the place waits for the book's map to give it a position.
+        if not anchor and ctx.kind == "invented" then
+            return { ai = { fictional = true, invented = true, anchor_name = rec.anchor, type = rec.type } }
+        end
         if anchor and AREA[anchor.kind] then
             -- Beside "Texas" would be the middle of Texas. A town may go where Gemini
             -- puts it in the state; a street or a house would only be in the way there.
@@ -233,7 +237,8 @@ local function settled_places(D)
         elseif one and one.key ~= key then out.only[norm] = false end
         if out.seen[key] then return end
         out.seen[key] = true
-        out.points[#out.points + 1] = place
+        -- A place of a fictional world has no position to measure from.
+        if place.lat then out.points[#out.points + 1] = place end
         if place.country then out.countries[place.country] = true end
     end
     for _, m in ipairs(D.mentions) do
@@ -423,10 +428,24 @@ end
 local function ai_place(D, item)
     local fields = item.place.ai
     local anchor = fields.anchor_row
+    local A = ai_apply.layer(D)
+    if fields.invented then
+        for key, p in pairs(D.places) do
+            if p.invented and p.norm == item.norm then
+                p.anchor = p.anchor or fields.anchor_name
+                return key
+            end
+        end
+        A.next_place = (A.next_place or 0) + 1
+        local key = "a" .. A.next_place
+        D.places[key] = { key = key, norm = item.norm, name = item.text, ai = true, fictional = true,
+            invented = true, kind = "fictional", anchor = fields.anchor_name, type = fields.type }
+        return key
+    end
     for key, p in pairs(D.places) do
         local same = p.norm == item.norm
             or (not anchor and fields.name ~= nil and (p.name or ""):lower() == fields.name:lower())
-        if p.ai and same and p.fictional == (anchor ~= nil) then
+        if p.ai and same and not p.invented and p.fictional == (anchor ~= nil) then
             -- An ocean is one place, wherever in it the position given is.
             if not anchor and ((p.name or "") .. (fields.name or "")):lower():find("ocean", 1, true) then return key end
             -- The anchor may change from chapter to chapter; the place does not.
@@ -434,7 +453,6 @@ local function ai_place(D, item)
             if not anchor and geo.distance_km(p.lat, p.lon, fields.lat, fields.lon) <= NEAR.town then return key end
         end
     end
-    local A = ai_apply.layer(D)
     A.next_place = (A.next_place or 0) + 1
     local key = "a" .. A.next_place
     local place = { key = key, norm = item.norm, ai = true, approximate = true, fictional = anchor ~= nil,
@@ -642,6 +660,8 @@ function ai_apply.receive(D, reply, ctx)
         end
         by_ch[part.ch] = { part = part, items = {}, answered = {}, dropped = {}, rejected = {}, rejected_norms = {}, counted = {}, all = {} }
     end
+    -- The kind of world most replies give; the reader's own choice always stays.
+    ctx.kind = bookdata.kind_after_vote(D, reply.book and reply.book.world)
     local summary = { places = 0, unresolved = 0, unsupported = reply.dropped or 0, unanswered = 0 }
     ctx.settled, ctx.passage = settled_places(D), passage
     local no_quote = {}
@@ -741,6 +761,7 @@ function ai_apply.receive(D, reply, ctx)
     for _, name in ipairs({ "setting", "period" }) do
         A.context[name] = reply.book[name] or A.context[name]
     end
+    if reply.book.world then bookdata.vote_kind(D, reply.book.world) end
     local function unanswered(part)
         if next(by_ch[part.ch].answered) then return false end
         local listed = 0

@@ -15,12 +15,15 @@ function rank.context(places)
     local ctx = { countries = {}, center = nil, n = 0 }
     local lats, lons = {}, {}
     for _, p in ipairs(places or {}) do
-        ctx.n = ctx.n + 1
-        if p.country then
-            ctx.countries[p.country] = (ctx.countries[p.country] or 0) + 1
+        -- A place of a fictional world has no position yet.
+        if p.lat and p.lon then
+            ctx.n = ctx.n + 1
+            if p.country then
+                ctx.countries[p.country] = (ctx.countries[p.country] or 0) + 1
+            end
+            lats[#lats + 1] = p.lat
+            lons[#lons + 1] = p.lon
         end
-        lats[#lats + 1] = p.lat
-        lons[#lons + 1] = p.lon
     end
     if ctx.n > 0 then
         ctx.center = { median(lats), median(lons) }

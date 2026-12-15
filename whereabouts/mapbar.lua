@@ -59,6 +59,19 @@ function icons.target(bb, x, y, r, w)
     bb:paintCircle(x, y, w, BLACK)
 end
 
+-- A folded map: three panels side by side, the middle one lower.
+function icons.maps(bb, x, y, r, w)
+    local third = math.floor(2 * r / 3)
+    for i = 0, 2 do
+        local left, drop = x - r + i * third, i == 1 and math.floor(r / 4) or 0
+        local top, h = y - r + drop, 2 * r - math.floor(r / 4)
+        bb:paintRect(left, top, third, w, BLACK)
+        bb:paintRect(left, top + h - w, third, w, BLACK)
+        bb:paintRect(left, top, w, h, BLACK)
+    end
+    bb:paintRect(x + r - w, y - r, w, 2 * r - math.floor(r / 4), BLACK)
+end
+
 function icons.cross(bb, x, y, r, w)
     r = math.floor(r * 0.8)
     local half = math.floor(w * 0.7)
@@ -79,6 +92,15 @@ local MapBar = InputContainer:extend{
     icons = icons,
 }
 
+-- Where Page/Chapter/Book goes, as fractions of the bar's width, and the
+-- width of one button: centred, clear of the buttons on both sides.
+function MapBar.span(n_left, n_right)
+    local most = math.max(1, n_left, n_right)
+    local tool = math.min(MAX_TOOL, 0.25 / most)
+    local side = most * tool
+    return side, 1 - side, tool
+end
+
 function MapBar:init()
     self.dimen = Geom:new{ x = 0, y = self.y, w = self.width, h = self.height }
     -- Not "Tap": the map's own taps pass through here first.
@@ -89,15 +111,17 @@ function MapBar:init()
         fields.x, fields.w = math.floor(from * self.width), math.floor((to - from) * self.width)
         self.parts[#self.parts + 1] = fields
     end
-    local tool = math.min(MAX_TOOL, 0.5 / math.max(1, #self.left + #self.right))
+    local from_view, to_view = MapBar.span(#self.left, #self.right)
+    -- Each side's buttons share its space evenly, so neither side has a gap.
+    local left_w, right_w = from_view / math.max(1, #self.left), from_view / math.max(1, #self.right)
     for i, b in ipairs(self.left) do
-        part((i - 1) * tool, i * tool, { icon = icons[b.icon], off = b.off, callback = not b.off and b.callback or nil })
+        part((i - 1) * left_w, i * left_w, { icon = icons[b.icon], off = b.off, callback = not b.off and b.callback or nil })
     end
     for i, b in ipairs(self.right) do
-        local from = 1 - (#self.right - i + 1) * tool
-        part(from, from + tool, { icon = icons[b.icon], off = b.off, callback = not b.off and b.callback or nil })
+        local from = to_view + (i - 1) * right_w
+        part(from, from + right_w, { icon = icons[b.icon], off = b.off, callback = not b.off and b.callback or nil })
     end
-    self.from, self.to = #self.left * tool, 1 - #self.right * tool
+    self.from, self.to = from_view, to_view
     local views = self.views or {}
     local each = (self.to - self.from) / math.max(#views, 1)
     for i, view in ipairs(views) do

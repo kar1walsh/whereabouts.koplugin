@@ -8,6 +8,7 @@ local InputDialog = require("ui/widget/inputdialog")
 local UIManager = require("ui/uimanager")
 local T = require("ffi/util").template
 local _ = require("gettext")
+local bookmap = require("whereabouts/bookmap")
 local N_ = _.ngettext
 
 local bookdata = require("whereabouts/bookdata")
@@ -85,15 +86,34 @@ return {
         -- only approximate (or nil).
         function Whereabouts:whereText(pin)
             local place = pin.place
+            -- On the book's map a fictional place is where the map draws it: the
+            -- real place it was pinned near on the world map means nothing there.
+            local D = self:getBook()
+            local in_use = not place.on_book_map and self:mapInUse(D)
+            local spot = in_use and in_use ~= bookmap.WORLD and bookdata.spot(D, place, in_use)
+            local on_book = place.on_book_map or place.fictional and spot
             local where, seen = {}, { [trimmed_lower(pin.label)] = true }
-            for _i, s in ipairs({ place.name or "", place.admin1 or "", place.country_name or "" }) do
+            local parts = { place.name or "", place.admin1 or "", place.country_name or "" }
+            if on_book and place.fictional then parts = { place.name or "" } end
+            for _i, s in ipairs(parts) do
                 if s ~= "" and not seen[trimmed_lower(s)] then
                     seen[trimmed_lower(s)] = true
                     where[#where + 1] = s
                 end
             end
             local note
-            if place.fictional then
+            if on_book then
+                -- Placed on the book's own map: by its label, or beside a place it is near.
+                local anchor = place.anchor
+                -- A pin copy carries approximate for the book's map; a saved place's
+                -- approximate is about the world map, so its on_map says instead.
+                local near = place.on_book_map and place.approximate or spot and spot.how == "near"
+                note = not near and _("On the book's map")
+                    or anchor and anchor ~= "" and T(_("Not drawn on the map: shown near %1"), anchor)
+                    or _("Not drawn on the map: shown near where the book puts it")
+            elseif place.invented and place.lat == nil then
+                note = bookmap.active(D) and _("Not on the book's map") or _("Fictional place: not on the world map")
+            elseif place.fictional then
                 local anchor = place.anchor -- the anchor's name
                 note = anchor and anchor ~= "" and T(_("Fictional place, shown near %1"), anchor) or _("Fictional place")
             elseif place.ai or place.approximate then
@@ -132,6 +152,21 @@ return {
                 table.insert(row, 1, button(_("Add to Book"), function() self:guarded("addFound", found) end))
             end
             local buttons = { row }
+            -- The other maps that have this place: the same place, highlighted, on that map.
+            local D = self:getBook()
+            local saved = D.places[pin.place.key] or pin.place
+            local shown = pin.place.map or self:mapInUse(D)
+            local titles = { [bookmap.WORLD] = _("World Map") }
+            for i, m in ipairs(bookdata.maps(D)) do titles[m.id] = self:mapTitle(m, i) end
+            local others = 0
+            for _i, id in ipairs(bookmap.maps_of(D, saved)) do
+                if id ~= shown and others < 3 then
+                    others = others + 1
+                    table.insert(buttons, others, { button(T(_("Show on %1"), titles[id]), function()
+                        self:guarded("reopenMap", id, { key = saved.key, place = saved, label = pin.label })
+                    end) })
+                end
+            end
             if (pin.count or 0) > 0 and self:canListMentions() then
                 table.insert(buttons, 1, { button(_("List of Mentions"), function() self:guarded("showMentions", pin) end) })
             end

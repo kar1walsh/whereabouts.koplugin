@@ -89,9 +89,14 @@ local function line(i, item)
     for _, s in ipairs({ p.admin1, p.country_name or p.country }) do
         if s and s ~= "" then where[#where + 1] = s end
     end
-    local out = { string.format('%d. "%s" -> %s%s%s [%s%s] %.2f, %.2f', i, item.text, p.name or "?",
-        #where > 0 and ", " or "", table.concat(where, ", "),
-        p.ai and "Estimate" or "Offline map", p.kind and (", " .. p.kind) or "", p.lat, p.lon) }
+    local out
+    if not p.lat then -- a place of a fictional world, before the book's map gives it a pin
+        out = { string.format('%d. "%s" -> %s [fictional world, no pin yet]', i, item.text, p.name or "?") }
+    else
+        out = { string.format('%d. "%s" -> %s%s%s [%s%s] %.2f, %.2f', i, item.text, p.name or "?",
+            #where > 0 and ", " or "", table.concat(where, ", "),
+            p.ai and "Estimate" or "Offline map", p.kind and (", " .. p.kind) or "", p.lat, p.lon) }
+    end
     for _, q in ipairs(item.quotes) do out[#out + 1] = '   - "' .. q:gsub("%s+", " ") .. '"' end
     return table.concat(out, "\n")
 end
