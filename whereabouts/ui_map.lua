@@ -24,7 +24,6 @@ local PROBLEMS = {
     gone = _("The map could not be downloaded from its address. Try again later, or look for a newer version of Whereabouts."),
     full = _("There is not enough free space for the map. Free some space, then choose Download Map under Settings again."),
     damaged = _("The downloaded map was damaged and has been removed. Choose Download Map under Settings to try again."),
-    no_curl = _("This device has no curl, which the download needs. The map can be copied by hand instead: see the install guide."),
     install = _("The new map could not be put in place. Restart KOReader, then choose Download Map under Settings again."),
 }
 
@@ -118,7 +117,7 @@ return {
             self.map_run = run
             UIManager:preventStandby()
             info(_("The map is downloading. You can keep reading: Whereabouts tells you when it is ready. Progress is under Settings."))
-            self:mapLater(run, POLL, "mapPoll")
+            self:mapLater(run, files.poll_seconds or POLL, "mapPoll")
         end
 
         -- Ends the download or the unpacking. text: what to tell the reader (nil: nothing).
@@ -148,7 +147,7 @@ return {
         function Whereabouts:mapPoll(run)
             local files = self:mapDownload()
             local ok, why, details = files.poll()
-            if ok == nil then return self:mapLater(run, POLL, "mapPoll") end
+            if ok == nil then return self:mapLater(run, files.poll_seconds or POLL, "mapPoll") end
             if not ok then
                 logger.warn("Whereabouts: map download failed:", why, details)
                 return self:mapStop(PROBLEMS[why])

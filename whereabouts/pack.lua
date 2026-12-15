@@ -41,6 +41,35 @@ function M.version(dir)
     return manifest and tostring(manifest.version) or nil
 end
 
+-- Size in bytes of a file, or nil.
+local function size_of(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local n = f:seek("end")
+    f:close()
+    return n
+end
+
+local function megabytes(n) return string.format("%.0f MB", n / 1000000) end
+
+-- The first file of dir whose size is not that in sizes ({ [name] = bytes }), in
+-- plain words, or nil.
+function M.wrong_size(dir, sizes)
+    local names = {}
+    for name in pairs(sizes or {}) do names[#names + 1] = name end
+    table.sort(names)
+    for _, name in ipairs(names) do
+        local have, want = size_of(dir .. "/" .. name), sizes[name]
+        if have and have ~= want then
+            if want >= 1000000 then
+                return string.format("%s is %s, but should be %s: it was not copied whole.", name, megabytes(have), megabytes(want))
+            end
+            return string.format("%s is %d bytes, but should be %d: it was not copied whole.", name, have, want)
+        end
+    end
+end
+
+-- nil, "missing" or "incompatible", and for incompatible what failed, in plain words.
 function M.open(dir)
     local files = {}
     for _, name in ipairs({ "pack.lua", "fold_table.lua", "places.sqlite", "tiles.mbtiles" }) do
@@ -49,20 +78,20 @@ function M.open(dir)
     end
 
     local manifest = manifest_of(files["pack.lua"])
-    if not manifest
-        or manifest.format ~= M.FORMAT or manifest.fold_rule ~= M.FOLD_RULE then
-        return nil, "incompatible"
+    if not manifest then return nil, "incompatible", "pack.lua could not be read." end
+    if manifest.format ~= M.FORMAT or manifest.fold_rule ~= M.FOLD_RULE then
+        return nil, "incompatible", "The map is version " .. tostring(manifest.version) .. ", which does not go with this version of Whereabouts."
     end
 
     local fold_ok, F = pcall(fold.load, files["fold_table.lua"])
-    if not fold_ok then return nil, "incompatible" end
+    if not fold_ok then return nil, "incompatible", "fold_table.lua could not be read. (" .. tostring(F) .. ")" end
 
-    local places_db = sqldb.open(files["places.sqlite"])
-    if not places_db then return nil, "incompatible" end
-    local tiles_db = sqldb.open(files["tiles.mbtiles"])
+    local places_db, perr = sqldb.open(files["places.sqlite"])
+    if not places_db then return nil, "incompatible", "places.sqlite could not be opened. (" .. tostring(perr) .. ")" end
+    local tiles_db, terr = sqldb.open(files["tiles.mbtiles"])
     if not tiles_db then
         places_db:close()
-        return nil, "incompatible"
+        return nil, "incompatible", "tiles.mbtiles could not be opened. (" .. tostring(terr) .. ")"
     end
 
     return setmetatable({

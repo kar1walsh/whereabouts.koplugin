@@ -1,10 +1,14 @@
--- One background Gemini request: a single curl call that runs on its own.
+-- One background Gemini request: a single curl call that runs on its own or, on
+-- a device without curl (Kobo, Android), KOReader's own connection, moved on a
+-- little at each poll (see net.lua).
 -- check() tests the key, start() sends a prompt, poll() checks for the result, cancel() stops it.
--- The API key goes only into a short-lived curl config file, never onto a
--- command line. Certificate checks stay on (never -k). No retries, no fallback.
+-- The API key goes only into a short-lived curl config file, or without curl
+-- stays in memory; never onto a command line. Certificate checks stay on
+-- (never -k). No retries.
 
 local json = require("json")
 local logger = require("logger")
+local net = require("whereabouts/net")
 
 local M = {}
 -- Over twice the longest useful reply seen. Gemini can get stuck repeating
@@ -13,12 +17,14 @@ M.MAX_OUTPUT = 32768
 
 local STATUS_MARKER = "__WHEREABOUTS_HTTP__"
 local MISSING_KEY = "The Gemini API key is missing. Add it in Whereabouts \226\134\146 Settings."
-local NO_CURL = "curl was not found on this device. Nothing was sent."
 local UNREADABLE = "Google's answer could not be read."
 local NO_TEXT_SENT = " None of the book's text was sent."
 local CHECK_SECONDS = 30
 -- A model asked to think sends nothing until it is done, and has taken 163 seconds.
 local SECONDS, THINKING_SECONDS = 180, 420
+
+-- Seconds between polls of a request without curl: each poll moves it on.
+M.NET_POLL = 0.2
 
 local job_counter = 0
 
@@ -98,6 +104,9 @@ local function brief(message)
     return message:find("://", 1, true) and "" or message
 end
 
+-- What a failure without curl is called in curl's exit codes.
+local NET_CODES = { offline = 7, timeout = 28, insecure = 60 }
+
 -- Why curl got no answer at all. sent: book text went out with the request.
 local function connection_error(exit_code, stderr_text, sent)
     local text
@@ -111,7 +120,7 @@ local function connection_error(exit_code, stderr_text, sent)
     else
         text = "The connection to Google was lost."
     end
-    return text, "curl exit code " .. tostring(exit_code) .. " " .. stderr_text
+    return text, "exit code " .. tostring(exit_code) .. " " .. stderr_text
 end
 
 -- What went wrong, in plain words. Google's own go to the log (see detail).
@@ -192,13 +201,8 @@ local function check_result(code, body, exit_code, stderr_text)
     return { ok = false, error = text, detail = body:sub(1, 500), http_status = code }
 end
 
--- Turns the finished job's files into the poll result.
-local function read_result(job, exit_code)
-    local body = read_file(job.resp) or ""
-    local status_text = read_file(job.status) or ""
-    local code = tonumber(status_text:match(STATUS_MARKER .. "(%d%d%d)"))
-    if code == 0 then code = nil end
-    local stderr_text = trim(read_file(job.err) or "")
+-- Turns what came back into the poll result. code: the HTTP status, or nil.
+local function read_result(job, code, body, exit_code, stderr_text)
 
     if job.check then return check_result(code, body, exit_code, stderr_text) end
     if not code then
@@ -254,17 +258,44 @@ function M.new(opts)
     local client = {}
     local exec = opts.exec or os.execute
 
+    -- The request body: prompt, with how long the model may think.
+    local function body_of(prompt, thinking)
+        return json.encode({ contents = { { role = "user", parts = { { text = prompt } } } },
+            generationConfig = { responseMimeType = "application/json", maxOutputTokens = M.MAX_OUTPUT,
+                thinkingConfig = thinking and { thinkingLevel = thinking } or nil } })
+    end
+
+    -- The same request without curl: it is moved on by poll. Nothing goes to disk.
+    local function launch_net(api_key, model, prompt, thinking)
+        local seconds = not prompt and CHECK_SECONDS or thinking and THINKING_SECONDS or SECONDS
+        local url = "https://generativelanguage.googleapis.com/v1beta/models/" .. tostring(model)
+        local headers = { { "Accept", "application/json" }, { "x-goog-api-key", api_key } }
+        local body
+        if prompt then
+            url = url .. ":generateContent"
+            headers[#headers + 1] = { "Content-Type", "application/json" }
+            body = body_of(prompt, thinking)
+        end
+        local ok, req = pcall(opts.request or net.request, { url = url, method = prompt and "POST" or "GET",
+            headers = headers, body = body, seconds = seconds, connect_seconds = 20 })
+        if not ok then return nil, "Could not start the Gemini request. Nothing was sent. " .. tostring(req) end
+        logger.dbg("Whereabouts: Gemini request started without curl")
+        return { net = req, check = prompt == nil, seconds = seconds, poll_seconds = M.NET_POLL }
+    end
+
     -- Sends prompt, or with none only asks whether the key and the model work.
     local function launch(api_key, model, prompt, thinking)
         if type(api_key) ~= "string" or trim(api_key) == "" then return nil, MISSING_KEY end
-        local curl = opts.curl or find_curl()
-        if not curl then return nil, NO_CURL end
+        local curl = opts.curl
+        if curl == nil then curl = find_curl() end
+        if not curl then return launch_net(api_key, model, prompt, thinking) end
 
         local base = opts.dir or default_dir()
         sweep_stale(base, opts.list_dir or list_dir)
         job_counter = job_counter + 1
         local folder = string.format("%s/job-%d-%d", base, os.time(), job_counter)
         -- Made directly, not through exec: exec is only for the curl and kill commands.
+        -- (Without curl, nothing is written: see launch_net.)
         os.execute("mkdir -p " .. shell_quote(base) .. " && mkdir -m 700 " .. shell_quote(folder))
 
         local job = { folder = folder, check = prompt == nil,
@@ -288,10 +319,7 @@ function M.new(opts)
             config[#config + 1] = "header = " .. curl_config_quote("Content-Type: application/json")
             config[#config + 1] = "header = " .. curl_config_quote("Expect:")
             config[#config + 1] = "data-binary = " .. curl_config_quote("@" .. job.body)
-            ok, werr = write_file(job.body,
-                json.encode({ contents = { { role = "user", parts = { { text = prompt } } } },
-                    generationConfig = { responseMimeType = "application/json", maxOutputTokens = M.MAX_OUTPUT,
-                        thinkingConfig = thinking and { thinkingLevel = thinking } or nil } }))
+            ok, werr = write_file(job.body, body_of(prompt, thinking))
         end
         config[#config + 1] = "url = " .. curl_config_quote(url)
         config[#config + 1] = ""
@@ -342,15 +370,34 @@ function M.new(opts)
     -- nil while curl runs; otherwise the result. The job's files are deleted first.
     function client:poll(job)
         if job.result then return job.result end
+        if job.net then
+            local r = job.net:step(0.1)
+            if not r then return nil end
+            local code = not r.error and r.status or nil
+            -- A reply cut short still has its status, as with curl.
+            if r.error and r.status then code = r.status end
+            local exit_code = r.error and (NET_CODES[r.error] or 56) or 0
+            job.result = read_result(job, code, r.body or "", exit_code, "(no curl) " .. tostring(r.detail or ""))
+            return job.result
+        end
         local done = read_file(job.done)
         if not done or trim(done) == "" then return nil end
-        local result = read_result(job, tonumber(trim(done)))
+        local status_text = read_file(job.status) or ""
+        local code = tonumber(status_text:match(STATUS_MARKER .. "(%d%d%d)"))
+        if code == 0 then code = nil end
+        local result = read_result(job, code, read_file(job.resp) or "", tonumber(trim(done)),
+            trim(read_file(job.err) or ""))
         clean_up(job)
         job.result = result
         return result
     end
 
     function client:cancel(job)
+        if job.net then
+            job.net:close()
+            job.result = { ok = false, error = "The request was cancelled." }
+            return
+        end
         -- A finished curl has no process left to kill (its pid may be reused).
         local finished = read_file(job.done) ~= nil
         local function pid_of()

@@ -127,14 +127,18 @@ return {
             end
             local row = { button(_("Edit"), function() self:guarded("editPlace", pin) end), button(_("Close")) }
             -- Show on Map opened it without adding it to the book.
-            local found = self.view and self.view.kind == "lookup" and self.view.key == pin.place.key and self.view.found
+            local found = self.view and self.view.key == pin.place.key and self.view.found
             if found then
                 table.insert(row, 1, button(_("Add to Book"), function() self:guarded("addFound", found) end))
+            end
+            local buttons = { row }
+            if (pin.count or 0) > 0 and self:canListMentions() then
+                table.insert(buttons, 1, { button(_("List of Mentions"), function() self:guarded("showMentions", pin) end) })
             end
             card = ButtonDialog:new{
                 title = self:placeCardText(pin),
                 title_align = "left",
-                buttons = { row },
+                buttons = buttons,
             }
             UIManager:show(card)
         end
@@ -159,14 +163,11 @@ return {
         function Whereabouts:editDone(old_key, new_key, refit)
             self.book_dirty = true
             self:saveBook()
+            -- A map opened by Show on Map keeps following the place, or forgets it when removed.
             local view = self.view
-            if view and view.kind == "lookup" and view.key == old_key then
-                if not new_key then
-                    UIManager:close(view.widget)
-                    self.view = nil
-                    return
-                end
-                view.key = new_key
+            if view and view.key == old_key then
+                view.key, view.found = new_key, nil
+                if not new_key then view.place = nil end
             end
             self:refreshView(refit)
         end

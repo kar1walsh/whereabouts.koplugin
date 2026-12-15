@@ -344,7 +344,7 @@ return {
             run.job, run.deadline = job, os.time() + (job.seconds or 180) + GRACE
             UIManager:preventStandby()
             run.awake = true
-            self:aiLater(run, POLL, "aiPoll", method, ...)
+            self:aiLater(run, job.poll_seconds or POLL, "aiPoll", method, ...)
         end
 
         -- Extracting text clears a selection, so a scan waits for it to end.
@@ -508,7 +508,7 @@ return {
                 if os.time() > run.deadline then
                     return self:aiStop(run, _("Gemini did not answer in time."), true)
                 end
-                return self:aiLater(run, POLL, "aiPoll", method, ...)
+                return self:aiLater(run, run.job.poll_seconds or POLL, "aiPoll", method, ...)
             end
             run.job = nil
             if not result.ok then
@@ -657,7 +657,7 @@ return {
             self:saveBook()
             if not text then return end
             text = self:withoutKey(text)
-            -- A connection error ends with curl's own words, without a full stop.
+            -- A connection error ends with the connection's own words, without a full stop.
             if not text:find("[%.%?!]%s*$") then text = text .. "." end
             if resume and run.checking then
                 text = text .. " " .. _("The places found are kept. Choose Finish Scan to check them.")

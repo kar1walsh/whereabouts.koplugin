@@ -1,6 +1,8 @@
 -- Gets the offline map (see pack.lua) from the internet: one curl download in the
--- background that can be carried on later, then unpacked beside the map in use
--- and put in its place only when it is whole. No UI here.
+-- background, or without curl (Kobo, Android) KOReader's own connection moved on
+-- at each poll (see net.lua). Either can be carried on later. The map is then
+-- unpacked beside the one in use and put in its place only when it is whole. No UI here.
+local net = require("whereabouts/net")
 local pack = require("whereabouts/pack")
 
 local M = {}
@@ -12,6 +14,8 @@ M.CURRENT = {
     url = "https://github.com/kar1walsh/whereabouts-map/releases/download/2026.12.2/whereabouts_pack_2026.12.2.zip",
     bytes = 61383114,
     unpacked = 121439609,
+    -- Sizes of its larger files, to tell a map that was not copied whole.
+    files = { ["places.sqlite"] = 101769216, ["tiles.mbtiles"] = 19656704, ["fold_table.lua"] = 12954 },
 }
 -- Free space to leave over.
 M.SPARE = 20 * 1024 * 1024
@@ -77,7 +81,8 @@ local function unzip(path, each)
 end
 
 -- opts: dir (where the map's folder is), name (of that folder), cache (a folder for the
--- download); curl, exec, unzip, map, free(dir) and protocol for the specs.
+-- download); curl (false: none), request (for net.request), exec, unzip, map, free(dir)
+-- and protocol for the specs.
 function M.new(opts)
     local D = {}
     local exec = opts.exec or os.execute
@@ -87,8 +92,12 @@ function M.new(opts)
     local base = opts.cache .. "/map-" .. map.version
     local part, pid, done, errs = base .. ".zip", base .. ".pid", base .. ".done", base .. ".err"
     local starts = 0
+    local poll_net
 
     D.map = map
+    -- Seconds between polls while KOReader's own connection downloads; nil with curl.
+    D.poll_seconds = nil
+    local req -- that connection
 
     local function remove_folder(path) os.execute("rm -rf " .. quote(path)) end
 
@@ -116,6 +125,10 @@ function M.new(opts)
     -- Stops curl and waits until it is gone, so that two never write the same file; one left by a KOReader that was killed counts too. What is
     -- downloaded stays. A number used again by another program is left alone.
     function D.cancel()
+        if req then
+            req:close()
+            req = nil
+        end
         local n = (read_file(pid) or ""):match("%d+")
         if n and not read_file(done) then
             exec("{ tr '\\000' ' ' < /proc/" .. n .. "/cmdline || ps -ww -p " .. n .. " -o args=; } 2>/dev/null | grep -qF "
@@ -125,15 +138,14 @@ function M.new(opts)
         os.remove(pid)
     end
 
-    -- Starts or carries on the download. true, or nil and "no_curl".
+    -- Starts or carries on the download. Returns true.
     function D.start()
         local curl = opts.curl
-        if not curl then
-            local pipe = io.popen("command -v curl 2>/dev/null", "r")
-            curl = pipe and pipe:read("*l")
-            if pipe then pipe:close() end
+        if curl == nil then
+            local ok, pipe = pcall(io.popen, "command -v curl 2>/dev/null", "r")
+            curl = ok and pipe and pipe:read("*l")
+            if ok and pipe then pipe:close() end
         end
-        if not curl or curl == "" then return nil, "no_curl" end
         os.execute("mkdir -p " .. quote(opts.cache))
         D.cancel()
         os.remove(done)
@@ -146,6 +158,13 @@ function M.new(opts)
             if f then f:write("0\n") f:close() end
             return true
         end
+        if not curl or curl == "" then
+            D.poll_seconds = 0.1
+            req = (opts.request or net.request){ url = map.url, file = part, offset = size_of(part) or 0,
+                follow = true, connect_seconds = 20, slow = { bytes = 500, seconds = 60 } }
+            return true
+        end
+        D.poll_seconds = nil
         exec("( " .. quote(curl) .. " --disable --silent --show-error --fail --location --ipv4 --http1.1"
             .. " --proto " .. quote("=" .. (opts.protocol or "https"))
             .. " --connect-timeout 20 --speed-limit 500 --speed-time 60 --continue-at -"
@@ -154,9 +173,31 @@ function M.new(opts)
         return true
     end
 
+    -- poll() for KOReader's own connection.
+    poll_net = function()
+        local r = req:step(0.05)
+        if not r then return nil end
+        req = nil
+        local have = size_of(part) or 0
+        local details = "no curl: " .. tostring(r.error or ("HTTP " .. tostring(r.status))) .. " " .. tostring(r.detail or "")
+            .. ", " .. have .. " of " .. map.bytes .. " bytes"
+        if have == map.bytes and not r.error then return true end
+        if have > map.bytes or r.error == "damaged" or r.status == 416 then
+            os.remove(part) -- not this map, or it cannot be carried on
+            return false, "damaged", details
+        end
+        local why
+        if not r.error then why = (r.status == 200 or r.status == 206) and "lost" or "gone"
+        elseif r.error == "timeout" then why = r.connected and "lost" or "offline"
+        elseif r.error == "offline" or r.error == "insecure" or r.error == "full" then why = r.error
+        else why = "lost" end
+        return false, why, details
+    end
+
     -- nil while it runs; then true, or false, why and details for the log. why: "offline",
     -- "lost" (carry on later), "insecure", "gone" (not at its address), "full", "damaged".
     function D.poll()
+        if req then return poll_net() end
         local code = tonumber((read_file(done) or ""):match("%d+"))
         if not code then return nil end
         local have = size_of(part) or 0
