@@ -1,5 +1,31 @@
 # Changelog
 
+## 2.0.0
+
+**Books with their own maps**
+- A book set in a fictional world, or with fictional places in the real one, can use the maps printed in it, up to 6, such as an overview and its close-ups.
+- Scan Book for Places also works out where the book is set: Real World, Real World With Fictional Places, or Fictional World. It follows what most chapters say. Change it under This Book → Where It's Set; your choice always stays.
+- After the scan, a fictional-world book offers to choose its maps from its pictures. A real-world book with fictional places is offered this when a picture is clearly a map. Any time: This Book → Book's Maps.
+- Pin Places on the Maps sends each map picture to Google, 1 request per map, only after asking. Gemini finds where each place's name is printed and the place is pinned there. A place the map leaves out sits in a small cluster beside the place the book puts it by, marked approximate.
+- Maps are named by the title printed on them, else their caption, else the places they show. Rename them on the Book's Maps screen.
+- A map printed sideways is turned the right way up.
+- Each place shows on the map that shows it best, a close-up before an overview. The map opens on the one most of the page's or chapter's places are on, filling the screen. The Maps button switches maps, and Show on … on a place card opens another map on the same place.
+- List of Places lists places shown on another map under On Other Maps, and places no map shows under Not on the Map.
+- In a fictional world, Show on Map looks only among the book's own places.
+
+**Map screen**
+- Maps, Fit All and List on the left; Page, Chapter and Book in the middle; −, + and Close on the right. On a book's map, + and − zoom in smaller steps.
+- A Places switch, at the left under the map, hides the places so the map's own names show.
+- Place names start with a capital letter, accented ones too. Bare compass directions ("East") are no longer shown as places.
+- When Page, Chapter or Book moves to another map, a short message names it.
+- When a map shows none of the book's places, it says why, instead of "No places yet".
+
+**Elsewhere**
+- Simpler menu: Open Map, List of Places, Scan Book for Places (Scan Again once done), Spoiler Guard, This Book, Settings, About. This Book holds Scan This Chapter, Book's Maps, Pin Places on the Maps and Where It's Set. The Gemini models are under Settings → Gemini Models.
+- List of Places has a third order, In Story Order.
+- Settings → Bold Place Names makes the names on the map bold.
+- Shorter questions and messages throughout.
+
 ## 1.1.0
 
 - Kobo and Android: scans and Download Map now work without `curl`. Where a device has no `curl`, Whereabouts uses KOReader's own connection, which checks Google's and GitHub's certificates the same way. Devices with `curl`, such as Kindles, keep using it.

@@ -20,6 +20,7 @@ local T = require("ffi/util").template
 local _ = require("gettext")
 
 local bookdata = require("whereabouts/bookdata")
+local bookmap = require("whereabouts/bookmap")
 local bookstore = require("whereabouts/bookstore")
 local carry_over = require("whereabouts/carry_over")
 local chapters = require("whereabouts/chapters")
@@ -115,12 +116,24 @@ function Whereabouts:menuItems()
         entry(_("Open Map"), function() self:onWhereaboutsOpen() end),
         entry(_("List of Places"), function() self:onWhereaboutsList() end),
         entry(function() return self:aiMenuText("book") end, function() self:aiMenuTap("book") end),
-        entry(function() return self:aiMenuText("chapter") end, function() self:aiMenuTap("chapter") end),
         {
             text = _("Spoiler Guard"),
-            help_text = _("Hides places that come up after the page you are on. Each book has its own setting."),
+            help_text = _("Hides places you haven't reached yet. Set for each book."),
             checked_func = function() return self:guardOn() end,
             callback = function() self:setGuard(not self:guardOn()) end,
+        },
+        {
+            text = _("This Book"),
+            sub_item_table = {
+                entry(function() return self:aiMenuText("chapter") end, function() self:aiMenuTap("chapter") end),
+                entry(_("Book's Maps"), function() self:guarded("bookMapsDialog") end),
+                {
+                    text = _("Pin Places on the Maps"),
+                    enabled_func = function() return require("whereabouts/bookmap").active(self:getBook()) end,
+                    callback = function() self:guarded("askReadLabels") end,
+                },
+                { text = _("Where It's Set"), sub_item_table = self:kindMenu() },
+            },
         },
         { text = _("Settings"), sub_item_table = self:settingsMenu() },
         {
@@ -346,7 +359,7 @@ function Whereabouts:bookProblem(file, problem)
     self.book_settings = nil
     local copy = bookstore.keep_copy(file)
     logger.warn("Whereabouts: cannot use", file, problem, "copy:", copy)
-    local text = _("Whereabouts could not read this book's saved places. The file has been left as it is, and changes you make now will not be saved.")
+    local text = _("This book's saved places can't be read. They're left as they are, and new changes won't be saved.")
     if copy then text = text .. "\n\n" .. T(_("A copy is kept in %1"), copy) end
     UIManager:nextTick(function() info(text) end)
 end
@@ -406,6 +419,8 @@ function Whereabouts:onCloseDocument()
     self:aiStop(self.ai) -- cancels its request; a late reply is thrown away
     self:saveBook()
     self:mapStop() -- what is downloaded is kept
+    self:dropPicture()
+    bookmap.skip = {}
     self:closePack()
     self.book, self.book_settings, self.book_dirty, self.chap = nil, nil, nil, nil
 end
@@ -421,7 +436,8 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
     local widget
     local ok, err = pcall(function()
         widget = MapWidget:new{
-            source = self.source,
+            source = opts.source or self.source,
+            wrap = opts.wrap,
             pins = pins,
             center = center,
             zoom = zoom,
@@ -432,6 +448,10 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             fit_zoom = opts.fit_zoom or nil,
             on_hold = opts.on_hold,
             on_list = function() self:guarded("openList") end,
+            on_maps = opts.on_maps,
+            hide_pins = self.pins_hidden or false,
+            on_pins_toggle = function(hidden) self.pins_hidden = hidden end,
+            bold_labels = self.settings:isTrue("bold_names"),
             on_pin_tap = function(pin, others)
                 if others then self:choosePin(pin, others) else self:showPlaceCard(pin) end
             end,
@@ -488,21 +508,40 @@ end
 
 -- scope: the view to open on, see bookModel (nil: the page). target (Show on
 -- Map): the place to open on, { key, place, label, pos, found }; it is on the map
--- in every view, and found is set when it is not in the book yet.
-function Whereabouts:openMap(scope, target)
-    if not self:getPack() then return end
-    local D, at = self:getBook(), self:at()
-    local view = { kind = "book", at = at, page = "", scope = scope }
+-- in every view, and found is set when it is not in the book yet. map_id: the map
+-- the reader picked ("world" or a book map); nil: the one most places are on.
+function Whereabouts:openMap(scope, target, map_id)
+    if not self:getPack() then return end -- also for its place list, on the book's map too
+    local D = self:getBook()
+    local at = self:at()
+    local view = { kind = "book", at = at, page = "", scope = scope, map_by_hand = map_id ~= nil }
     for k, v in pairs(target or {}) do view[k] = v end
     if self:chapters():supported() then
         local ok, text = pcall(self:chapters().page_text, self:chapters(), true)
         if ok and type(text) == "string" then view.page = text end
     end
+    -- A book map whose picture cannot be read gives way to the next best map.
+    local picture, failed
+    for _ = 1, bookdata.MAX_MAPS + 1 do
+        view.map = map_id or self:pickMap(D, view)
+        if view.map == bookmap.WORLD then break end
+        picture = self:pictureSource(D, view.map, true)
+        if picture then break end
+        failed = true
+        if map_id then view.map = bookmap.WORLD break end
+    end
+    if failed then
+        info(picture and _("One of the book's maps could not be read. Another map is shown instead.")
+            or _("The book's map could not be read. The world map is shown instead."))
+    end
     local model = self:bookModel(D, view)
     local center = model.target and { lon = model.target.place.lon, lat = model.target.place.lat }
     local widget = self:showMap(model.pins, center, center and LOOKUP_ZOOM, model.title, {
         views = model.views, focus = model.focus, home = model.home, fit_zoom = model.fit_zoom,
-        on_hold = function(lon, lat) self:guarded("addPlaceAt", lon, lat) end,
+        -- A place added by holding goes at a real position: not on the book's map.
+        on_hold = not picture and function(lon, lat) self:guarded("addPlaceAt", lon, lat) end or nil,
+        source = picture, wrap = not picture,
+        on_maps = bookmap.active(D) and function() self:guarded("chooseShownMap") end or nil,
         view = view,
     })
     if not widget or #model.pins > 0 then return end
@@ -511,14 +550,31 @@ function Whereabouts:openMap(scope, target)
         return
     end
     if at.guard and bookdata.list_changed(D, "ai", at.chapters) then
-        info(_("This book's chapter list has changed since its scan, so the spoiler guard is hiding those places. Scan again from the Whereabouts menu."))
+        info(_("The chapters have changed since the scan, so Spoiler Guard hides its places. Scan the book again."))
     elseif not self:chapters():supported() then
         info(_("No places yet. Select a name in the text and choose Show on Map."))
     elseif at.guard and viewmodel.book_map(D, { pos = at.pos, guard = false, chapters = at.chapters })[1] then
         info(_("No places have come up by this page. They appear on the map as you read."))
+    elseif next(D.places) and not self:anyPlaceOn(D, view.map) then
+        -- The book has places, just none this map can show.
+        if view.map ~= bookmap.WORLD then
+            info(_("None of the book's places are on this map yet. Choose Pin Places on the Maps."))
+        elseif bookmap.active(D) then
+            info(_("None of these places are on the world map. Choose another with the Maps button."))
+        else
+            info(_("This book's places aren't on the world map. Choose its maps under This Book → Book's Maps."))
+        end
     else
-        info(_("No places yet. Choose Scan Book in the Whereabouts menu to find them."))
+        info(_("No places yet. Choose Scan Book for Places to find them."))
     end
+end
+
+-- True when map_id can show at least one of the book's places.
+function Whereabouts:anyPlaceOn(D, map_id)
+    for _k, p in pairs(D.places) do
+        if bookmap.position(D, p, map_id) then return true end
+    end
+    return false
 end
 
 -- How many pages back to look for a place when the page names none.
@@ -584,8 +640,10 @@ function Whereabouts:targetPin(D, view, pins)
 end
 
 function Whereabouts:bookModel(D, view)
-    local pins = self:addSymbols(D, viewmodel.book_map(D, view.at))
+    -- Only the places the map in use can show, where it shows them.
+    local pins = bookmap.pins(D, self:addSymbols(D, viewmodel.book_map(D, view.at)), view.map)
     local target = self:targetPin(D, view, pins)
+    if target then target = bookmap.pins(D, { target }, view.map)[1] end
     if #pins == 0 and not target then
         return { pins = pins, title = _("Book map"), views = false, focus = false, home = false, fit_zoom = false }
     end
@@ -652,6 +710,16 @@ function Whereabouts:switchScope(scope)
     local view = self.view
     if not (view and view.kind == "book") then return end
     view.scope = scope
+    -- Another view may live on another map, unless the reader picked one.
+    local D = self:getBook()
+    local map = not view.map_by_hand and not view.key and self:pickMap(D, view)
+    if map and map ~= view.map then
+        self:reopenMap()
+        -- Say so, so the change is no surprise; the message goes by itself.
+        local name = map == bookmap.WORLD and _("World Map") or self:mapTitle(bookdata.map(D, map))
+        UIManager:show(InfoMessage:new{ text = T(_("Map changed to %1"), name), timeout = 2 })
+        return
+    end
     self:refreshView()
 end
 
@@ -760,6 +828,15 @@ function Whereabouts:lookupSelection(selection)
     local key = bookdata.choice(D, norm) or viewmodel.ai_place(D, norm, self:at(pos))
     if key then return self:openPlace(D, D.places[key], cleaned, pos) end
 
+    -- In a fictional world the real world's places of the same name are no use.
+    if bookdata.kind(D) == "invented" then
+        for k, p in pairs(D.places) do
+            if p.norm == norm or (p.name and P.fold.fold(p.name) == norm) then return self:openPlace(D, D.places[k], cleaned, pos) end
+        end
+        info(T(_("“%1” is not one of this book's places."), cleaned))
+        return
+    end
+
     -- "Bangor, Maine": the words beside the name say which one.
     local head, tail = cleaned:match("^(.-)%s*[,%(]%s*(.+)$")
     local page
@@ -860,7 +937,7 @@ end
 -- The reader picked place for a looked-up word: saves the choice and shows it.
 -- page_norm: the name matched on the page, when the place was found through
 -- it. pos_known: false when the reading position is unknown (PDF, or an
--- error): the choice is kept, but no mention at a made-up position. source:
+-- error): the choice is kept, but no mention at a fictional position. source:
 -- the mention's source, "lookup" by default ("manual" for Add a place).
 function Whereabouts:placeChosen(D, place, cleaned, norm, pos, page_norm, pos_known, source)
     local key = self:addPlace(D, place)
@@ -880,6 +957,11 @@ end
 -- Opens the book map on one place, with the page, chapter and book views. A
 -- map already open (adding a place by holding it) gives way. Saves nothing.
 function Whereabouts:openPlace(D, place, cleaned, pos, found)
+    -- A fictional place no map can show: its card says so.
+    if not bookmap.home(D, place) then
+        local pin = self:lookupPin(D, place.key, cleaned, pos) or { place = place, count = 0, label = cleaned }
+        return self:showPlaceCard(self:addSymbols(D, { pin })[1])
+    end
     if self.view and self.view.widget then UIManager:close(self.view.widget) end
     self.view = nil
     self:openMap(nil, { key = place.key, place = place, label = cleaned, pos = pos, found = found })
@@ -924,5 +1006,6 @@ require("whereabouts/ui_list").install(Whereabouts)
 require("whereabouts/ui_settings").install(Whereabouts)
 require("whereabouts/ui_map").install(Whereabouts)
 require("whereabouts/ui_ai").install(Whereabouts)
+require("whereabouts/ui_bookmap").install(Whereabouts)
 
 return Whereabouts
