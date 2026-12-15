@@ -24,6 +24,7 @@ local bookstore = require("whereabouts/bookstore")
 local carry_over = require("whereabouts/carry_over")
 local chapters = require("whereabouts/chapters")
 local gazetteer = require("whereabouts/gazetteer")
+local map_download = require("whereabouts/map_download")
 local ignorelist = require("whereabouts/ignorelist")
 local matcher = require("whereabouts/matcher")
 local pack = require("whereabouts/pack")
@@ -216,6 +217,24 @@ local function places_readable(P)
     end)
 end
 
+-- Opens the map in dir: the pack, or nil, its problem ("missing" or
+-- "incompatible") and for incompatible what is wrong, in plain words.
+local function open_pack(dir)
+    local current = map_download.CURRENT
+    -- A file that was not copied whole may still open; its size tells.
+    local short = pack.version(dir) == current.version and pack.wrong_size(dir, current.files)
+    if short then return nil, "incompatible", short end
+    local P, code, why = pack.open(dir)
+    if P then
+        local ok, err = places_readable(P)
+        if not ok then
+            P:close()
+            return nil, "incompatible", "places.sqlite could not be read. (" .. tostring(err) .. ")"
+        end
+    end
+    return P, code, why
+end
+
 function Whereabouts:packDir()
     local dir = DataStorage:getDataDir()
     local folder = carry_over.folder(dir .. OLD_PACK_DIR, dir .. PACK_DIR, "pack.lua")
@@ -227,13 +246,16 @@ end
 -- telling the reader why).
 function Whereabouts:getPack()
     if self.pack then return self.pack end
-    local P, code = pack.open(self:packDir())
-    if P and not places_readable(P) then
-        P:close()
-        P, code = nil, "incompatible"
-    end
+    local dir = self:packDir()
+    local P, code, why = open_pack(dir)
     if not P then
-        self:mapMenuTap(_(pack.MESSAGES[code]))
+        local text = _(pack.MESSAGES[code])
+        if why then
+            logger.warn("Whereabouts: the map in", dir, "was refused:", why)
+            -- The first sentence, in plain words; the rest (the library's own) is in crash.log.
+            text = text .. "\n\n" .. why:gsub("%s*%(.*$", "") .. " " .. _("Details are in crash.log.")
+        end
+        self:mapMenuTap(text)
         return nil
     end
     self.pack = P
@@ -464,17 +486,21 @@ end
 -- The book map: what Gemini confirmed and the places the reader chose. With
 -- nothing to show it is the plain world map.
 
--- scope: the view to open on, see bookModel (nil: the page).
-function Whereabouts:openMap(scope)
+-- scope: the view to open on, see bookModel (nil: the page). target (Show on
+-- Map): the place to open on, { key, place, label, pos, found }; it is on the map
+-- in every view, and found is set when it is not in the book yet.
+function Whereabouts:openMap(scope, target)
     if not self:getPack() then return end
     local D, at = self:getBook(), self:at()
     local view = { kind = "book", at = at, page = "", scope = scope }
+    for k, v in pairs(target or {}) do view[k] = v end
     if self:chapters():supported() then
         local ok, text = pcall(self:chapters().page_text, self:chapters(), true)
         if ok and type(text) == "string" then view.page = text end
     end
     local model = self:bookModel(D, view)
-    local widget = self:showMap(model.pins, nil, nil, model.title, {
+    local center = model.target and { lon = model.target.place.lon, lat = model.target.place.lat }
+    local widget = self:showMap(model.pins, center, center and LOOKUP_ZOOM, model.title, {
         views = model.views, focus = model.focus, home = model.home, fit_zoom = model.fit_zoom,
         on_hold = function(lon, lat) self:guarded("addPlaceAt", lon, lat) end,
         view = view,
@@ -545,9 +571,22 @@ end
 -- or else the whole book (view.scope says which).
 -- Its switch goes to the other views that have places. false: none, see
 -- MapWidget:update.
+-- The pin of the place Show on Map opened the map on (view.key), or nil.
+function Whereabouts:targetPin(D, view, pins)
+    if not view.key then return nil end
+    for _, pin in ipairs(pins) do
+        if pin.place.key == view.key then return pin end
+    end
+    local place = D.places[view.key] or view.place
+    if not place then return nil end
+    local pin = self:lookupPin(D, view.key, view.label, view.pos) or { place = place, count = 0, label = view.label }
+    return self:addSymbols(D, { pin })[1]
+end
+
 function Whereabouts:bookModel(D, view)
     local pins = self:addSymbols(D, viewmodel.book_map(D, view.at))
-    if #pins == 0 then
+    local target = self:targetPin(D, view, pins)
+    if #pins == 0 and not target then
         return { pins = pins, title = _("Book map"), views = false, focus = false, home = false, fit_zoom = false }
     end
     local chapter = viewmodel.chapter_mentions(D, view.at)
@@ -568,6 +607,16 @@ function Whereabouts:bookModel(D, view)
     end
     local shown = { page = viewmodel.pins_of(pins, page), chapter = in_chapter, book = pins }
     local scope = view.scope or "page"
+    if target then
+        -- It was selected on this page, so the map opens on the page; every view shows it.
+        local function has(list)
+            for _, pin in ipairs(list) do if pin.place.key == target.place.key then return true end end
+            return false
+        end
+        for _, s in ipairs(SCOPES) do
+            if not has(shown[s]) then shown[s][#shown[s] + 1] = target end
+        end
+    end
     if scope == "page" and #shown.page == 0 then scope = "chapter" end
     if scope == "chapter" and #shown.chapter == 0 then scope = "book" end
     view.scope = scope
@@ -588,11 +637,12 @@ function Whereabouts:bookModel(D, view)
     local home = viewmodel.latest(D, view.at, focus or scope == "book" and story or shown[scope], page)
         or viewmodel.latest(D, view.at, shown[scope], page)
     return {
+        target = target,
         pins = shown[scope],
-        title = scope == "page" and earlier and _("Last place mentioned") or "",
+        title = target and target.place.name or scope == "page" and earlier and _("Last place mentioned") or "",
         views = views,
         focus = focus or false,
-        home = home or false,
+        home = target and target.place or home or false,
         fit_zoom = scope == "page" and LOOKUP_ZOOM or false,
     }
 end
@@ -619,9 +669,6 @@ function Whereabouts:refreshView(refit)
         if #(view.widget.pins or {}) == 0 and #model.pins > 0 or view.scope ~= scope then refit = true end
         view.widget:update{ pins = model.pins, title = model.title, views = model.views,
             focus = model.focus, home = model.home, fit_zoom = model.fit_zoom, refit = refit }
-    elseif view.kind == "lookup" then
-        local pin = self:lookupPin(D, view.key, view.label, view.pos)
-        if pin then view.widget:update{ pins = self:addSymbols(D, { pin }), title = pin.place.name, refit = refit } end
     end
 end
 
@@ -830,11 +877,12 @@ function Whereabouts:placeChosen(D, place, cleaned, norm, pos, page_norm, pos_kn
     self:openPlace(D, D.places[key], cleaned, pos)
 end
 
--- Shows one place on the map. Saves nothing.
+-- Opens the book map on one place, with the page, chapter and book views. A
+-- map already open (adding a place by holding it) gives way. Saves nothing.
 function Whereabouts:openPlace(D, place, cleaned, pos, found)
-    local pin = self:lookupPin(D, place.key, cleaned, pos) or { place = place, count = 0, label = cleaned }
-    self:showMap(self:addSymbols(D, { pin }), { lon = place.lon, lat = place.lat }, LOOKUP_ZOOM, place.name,
-        { view = { kind = "lookup", key = place.key, label = cleaned, pos = pos, found = found } })
+    if self.view and self.view.widget then UIManager:close(self.view.widget) end
+    self.view = nil
+    self:openMap(nil, { key = place.key, place = place, label = cleaned, pos = pos, found = found })
 end
 
 -- The Show on Map pin for place key, with its count of visible mentions;
@@ -871,6 +919,7 @@ function Whereabouts:showAbout()
 end
 
 require("whereabouts/ui_edits").install(Whereabouts)
+require("whereabouts/ui_mentions").install(Whereabouts)
 require("whereabouts/ui_list").install(Whereabouts)
 require("whereabouts/ui_settings").install(Whereabouts)
 require("whereabouts/ui_map").install(Whereabouts)

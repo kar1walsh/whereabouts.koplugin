@@ -2,7 +2,7 @@
 
 See where the places in your book are, on an offline world map. Scan a book once, then glance at the map while you read.
 
-**Version:** 1.0.0  
+**Version:** 1.1.0  
 **Works with:** EPUB books. Looking up a single name also works in PDFs.  
 **Needs:** a one-time 62 MB map download, and your own Google Gemini API key to scan books.
 
@@ -17,10 +17,11 @@ See where the places in your book are, on an offline world map. Scan a book once
 ## What it does
 
 - **Open Map** shows the places on your page, in the chapter or in the whole book. Tap a pin to see where it is and the line it comes from.
+- **List of Mentions**, on a place's card, lists every time the place comes up in the book, with chapter, page and the words around it. Tap one to go to that page.
 - **List of Places** shows every place from A to Z or by kind, with how often it is mentioned. Filter it to this page, this chapter or this book.
 - **Scan Book** finds the places for you, once per book. You can keep reading, stop, and carry on later.
 - **Scan This Chapter** does the same for one chapter.
-- **Show on Map** looks up a name you select in the text. It needs no scan and no internet.
+- **Show on Map** looks up a name you select in the text and opens the map on it, with the book's other places around it. It needs no scan and no internet.
 - **Edit** a pin to correct it, or hold your finger on the map to add a place. Your changes are kept if you scan again.
 - **Spoiler Guard** hides places that come up after your page. It is off until you turn it on, and each book has its own setting.
 
@@ -28,7 +29,7 @@ After a scan, the map and the list work without internet.
 
 ## Install
 
-1. Install **Whereabouts** from the Storefront plugin, or do it by hand: download `Whereabouts_v1.0.0_Manual_Install.zip` from [Releases](https://github.com/kar1walsh/whereabouts.koplugin/releases), unzip it, and copy the `whereabouts.koplugin` folder into `koreader/plugins/`.
+1. Install **Whereabouts** from the Storefront plugin, or do it by hand: download `Whereabouts_v1.1.0_Manual_Install.zip` from [Releases](https://github.com/kar1walsh/whereabouts.koplugin/releases), unzip it, and copy the `whereabouts.koplugin` folder into `koreader/plugins/`.
 2. Restart KOReader and open a book.
 3. Open **Tools → Whereabouts → Open Map**. The first time, it offers to download the world map. You can keep reading while it downloads, and carry on later if the Wi-Fi drops.
 
@@ -63,7 +64,7 @@ To update, replace the whole `whereabouts.koplugin` folder. Your map, API key an
 
 ## Tested on
 
-Kindle Paperwhite 4 with KOReader 2026.07.1. It has not been tested on Kobo or other devices. Scans and the map download need `curl`, which some devices may not have.
+Kindle Paperwhite 4 with KOReader 2026.07.1. It has not been tested on Kobo, Android or other devices yet. From 1.1.0, devices without `curl`, such as Kobo and Android, use KOReader's own connection for scans and the map download. Reports from those devices are very welcome.
 
 ## Report a problem
 

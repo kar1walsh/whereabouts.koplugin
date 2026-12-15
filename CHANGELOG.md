@@ -1,5 +1,164 @@
 # Changelog
 
+## 1.1.0
+
+- Kobo and Android: scans and Download Map now work without `curl`. Where a device has no `curl`, Whereabouts uses KOReader's own connection, which checks Google's and GitHub's certificates the same way. Devices with `curl`, such as Kindles, keep using it.
+- When a map is refused, the message now says which file is wrong and why, for example a file that was not copied whole. The details go to crash.log.
+- List of Mentions, on a place card: every time the place's name comes up in the book, with its chapter, page and the words around it. Tap one to go to that page; Back returns. With the spoiler guard on, it stops at the page you are reading.
+- Show on Map now opens the book map on the place, with Page, Chapter and Book as usual, instead of a map of that place alone.
+
 ## 1.0.0
 
-- The first public version.
+- The first public version. The same as 0.9.0.
+
+## 0.9.0
+
+- Download Map, under Settings: gets the world map over Wi-Fi (62 MB) and puts it in place, so nothing has to be copied from a computer. It can be stopped and carried on later, and a damaged download never replaces a working map. Whereabouts offers it by itself when there is no map yet.
+- The same entry shows the version of the map, and offers a newer one when there is one. Scanned books keep their places.
+- List of Places says why it is empty when a book has no places yet.
+- Google's own words for a "busy" answer go to crash.log.
+
+## 0.8.2
+
+- A passage Gemini refuses to read no longer stops the scan of the whole book.
+- The last page of a book is scanned too.
+- Badly made books: a table of contents with only "Cover" or "Contents" in it no longer means that nothing is scanned, and text before a table of contents that starts late is scanned.
+- Books in Russian, Greek, Chinese, Japanese and other scripts can be scanned. Names in « » are counted.
+- Error messages are shorter and say what to do. Google's own words go to crash.log.
+- The key check no longer takes a Wi-Fi sign-in page for an answer from Google.
+
+## 0.8.1
+
+- Spoiler Guard is off unless you turn it on. Books where you chose on or off keep that.
+
+## 0.8.0
+
+- List of Places: This Page, This Chapter and This Book at the top choose which places are listed, each with how often it is mentioned there. It works for A–Z and By Kind.
+- Oceans are listed under Rivers, Seas and Nature, and a new scan gives each one entry.
+
+## 0.7.1
+
+- The final check may take up to 7 minutes (it was 3): Gemini is sometimes slow, and the check was given up too early.
+- The number of requests is estimated better for books with short closing notes.
+- Scan Book also passes over numbered notes, lists of maps, sources and the Project Gutenberg licence.
+
+## 0.7.0
+
+- Everything now goes by the name Whereabouts: the folder is `whereabouts.koplugin`, and the map pack is `whereabouts_pack`. The API key, settings, saved places, map pack and gestures of earlier versions are taken over the first time KOReader opens a book. Delete the old `historymap.koplugin` folder when you update.
+
+## 0.6.3
+
+- Islands, rivers and regions far from the book's other places are no longer left out.
+- The final check judges a name by passages from the whole book, not only the first ones.
+- Scan Book passes over title pages, notes, the bibliography and the index, so it needs fewer requests. Scan This Chapter still reads them.
+- When Google's service is busy, a scan waits a minute and sends the same request again, up to three times, before it stops. Any other error still stops it at once.
+- **List of Places**, in the menu and beside the map's recentre button: every place in the book from A to Z, or grouped by kind with the most mentioned first. Tap one to see it on the map; hold it for its details and to edit or remove it.
+- Invented places come out right more often: beside the real place Gemini names even when the position it gives is wrong, once, and under their whole name.
+- A name the book uses for one place no longer gets a second pin close by.
+- The final check uses a stronger model, Gemini 3.8 Flash, and the chapters stay on the faster 3.5 Flash-Lite. Both can be changed in Settings. A book scanned before offers **Finish Scan** again, for one request.
+- "Mentioned N times" counts every time the book names a place, not only the passages Gemini quoted. Scan a book again to update its counts.
+
+## 0.6.2
+
+- Symbols for different places: a star for capitals, a ringed dot for cities, a dot for towns, a triangle for nature, a castle for historic sites, a square for the rest. Countries and regions are spaced capitals with no pin; seas, rivers and lakes are slanted. Approximate places are hollow. The key has its own strip under the map and lists only what is on the screen.
+- **Show on Map** finds "the Gila" as well as "Gila".
+- The number of requests shown before a scan no longer goes by the cover: it came out far too low for some books.
+- On the first pages of a scanned book the map no longer asks you to scan it again.
+- Zooming out stops at one whole world.
+- Turning the screen while the map is open no longer leaves it sideways with buttons that do not work.
+- The final check also says which places were capitals when the book is set; until then the stars are today's capitals.
+- A new bar under the map: Page, Chapter and Book in one switch that shows where you are, larger icons, and buttons that never change place. The title in the corner only shows when it says something more, as "Last place mentioned" does.
+- A cleaner map: place names, the title and the key have a thin white outline instead of a white box, names are a little smaller, and pins are slimmer.
+- The final check labels every name in turn (place, person, army unit, vehicle, brand, newspaper, event and so on) instead of picking out the wrong ones, which missed many. Books checked by 0.6.0 or 0.6.1 offer **Finish Scan** once more: one request.
+- A simpler pin card: the name, where it is, a quote from the book, how often and where first it is mentioned, and two buttons, **Edit** and **Close**.
+- **Edit** holds Change Place, Mark as Fictional and Remove. Mark as Approximate is gone; places marked earlier stay as they are.
+- **Show on Map** opens the best match straight away and asks only when several places fit. **Add to Book** on its card keeps the place on your map.
+
+## 0.6.1
+
+- Crowded places no longer show a number ("Saigon +3"). A big pin always has its name, and other places nearby are small dots that become named pins as you zoom in.
+
+## 0.6.0
+
+- Smarter about what is a place: at the end of **Scan Book**, Gemini looks at every place found together, with the passages they come from, and takes off what is not a place in this book or is pinned in the wrong spot. It is one extra request. A book scanned earlier offers **Finish Scan**, which does only this.
+- Military units, newspapers and aircraft that an earlier scan put on the map are hidden.
+- A page that only names somewhere far from the story opens on the last place of the story instead.
+- Pins that touch are drawn as one ("Saigon +3"); tap it to choose. Names move to a free side of their pin.
+- A simpler menu: Open Map, Scan Book, Scan This Chapter, Spoiler Guard, Settings, About. Needs review, the offline scan, match strictness and ignored words are gone. Words ignored earlier stay ignored.
+- **Show on Map** offers a search when the name is not on the offline map.
+- Shorter messages before and after a scan.
+
+## 0.5.1
+
+- On a page that names no place, **Open map** shows the last place mentioned before it, instead of the chapter.
+- A place named in passing on the other side of the world no longer decides where the map opens or where **+** zooms in.
+- Switching between Page, Chapter and Book keeps the map where it is, at the same zoom. ⌖ goes to the main area of the view, and a second tap shows every pin.
+
+## 0.5.0
+
+- **Open map** opens on the places named on the page you are reading. A page with none opens the chapter.
+- **Page**, **Chapter** and **Book** buttons switch between the views.
+- **+** zooms in on the place mentioned last. Once you drag the map, it zooms in where you are.
+- The chapter view always opens on the part of the world where most of its places are. Before, it often showed the whole world.
+- A key on the map explains the markers: a circle is a known location, a hollow square is approximate. Tapping a pin says why.
+
+## 0.4.0
+
+- The plugin is now called **Whereabouts** (it was History Map). The folder is still `historymap.koplugin`, so saved places, settings and gestures carry over.
+
+## 0.3.1
+
+- **Open map** starts on the area where most of the chapter's places are, instead of zooming out to fit a place named in passing. ⌖ shows them all.
+
+## 0.3.0
+
+- **Scan whole book with AI**: Gemini reads the book once and finds its places. The map then works offline. It needs your own API key.
+- **Open map** shows the places in the chapter you are reading, with a button for the whole book.
+- **Needs review** lists the names that could not be settled.
+- If Gemini gets stuck repeating itself, the scan uses what is complete and carries on.
+- The spoiler guard is now set for each book.
+- Removed: Here and now, Journey so far and Travel speed. Gestures for the old views open the map. Saved places are kept.
+
+## 0.2.3
+
+- Much better place matching. Lonesome Dove went from 281 places, spread across the world, to about 125 that are nearly all on the trail through Texas, the plains and Montana.
+- Learns the book's own region (for example the US, or Ireland) from the countries and states it names. Places outside that region are only shown when they are well known (a country, a capital or a big city: Ireland, Shanghai, Mexico City), so China is China, not China, Texas.
+- A small town named by one word counts only after a place word ("in Ogallala", "to Dodge"). Big cities, states and countries count on their own.
+- Characters are no longer places. The scan learns who the people are ("Lorena said", "Captain Call", "Pedro Flores"), and drops what it had already pinned for them.
+- Everyday words, words in capitals, tribe and nationality names ("the Sioux", "a Pole") and titles ("the Queen") need a place word before them.
+- "the Pecos", "the Platte", "the Canadian" are the rivers, and "Dodge" is Dodge City once Dodge City has come up. "Colorado" stays the state, but "the Colorado" is the river.
+- Old names of big cities count ("Saigon" for Ho Chi Minh City), and countries show under their usual name ("Vietnam", not "Socialist Republic of Vietnam").
+- Books set in more than one country work too: every mention counts towards the book's region, so in Ghost Soldiers the Philippines (Cabanatuan, Bataan, Manila, Luzon) sits beside the soldiers' home towns in the US.
+- Names stored with a longer form are found: "Cabanatuan" (Cabanatuan City), "Palawan" (Palawan Island), "Philippines" (Republic of the Philippines). First names in lists of soldiers ("Ira Taylor", "Everett Keyes") and phrases like "Red Cross" and "Rising Sun" are no longer places, nor is "General MacArthur".
+- New map pack **2026.12.2** (place list only; the map itself is unchanged): adds big provinces and counties (Bataan, Nueva Ecija, Pampanga), peninsulas and gulfs. 0.2.3 also works with the old pack, without those places.
+- To see the change in a book scanned with an earlier version, run **Scan whole book** again. Hand edits are kept.
+
+## 0.2.2
+
+- Fixes the Kindle freezing during **Scan whole book**. Scans no longer start a background copy of KOReader for each chapter (on a Kindle short of memory, that copy could freeze the device). The scan now runs in KOReader itself in short steps, giving the screen back every tenth of a second, so the reader stays responsive and a tap still stops it.
+
+## 0.2.1
+
+- Scans no longer stop with "History Map hit an error" when the Kindle cannot start a background task (seen on Lonesome Dove at chapter 20). That chapter is now scanned in KOReader itself instead, and the reason is written to crash.log.
+- Scans use much less memory: each chapter's results come back several times smaller, and memory is freed after every chapter.
+
+## 0.2.0
+
+- **Journey so far** (new gesture action: Map: journey so far): a route line through the places in reading order, with a timeline to step back through the chapters, and the distance and travel time of each leg.
+- **Scan this chapter** and **Scan whole book**: find the places in a chapter or the whole book, fully offline. You can stop a scan and carry on later; finished chapters are kept.
+- **Hand edits**: add a place (menu or by holding the map), change a place, mark one as fictional, or remove one. Your edits survive a rescan.
+- **Ignored words**: remove a word from this book or from all books, and un-ignore words in Settings.
+- **Settings** submenu: Spoiler guard, Travel speed, Match strictness (Strict, Normal, Loose) and Ignored words.
+- Books opened with 0.1.0 keep their places.
+- If you go back to 0.1.0 after using 0.2.0, each book's places start afresh.
+
+## 0.1.0 (first offline release)
+
+- **Show on map**: select or long-press a place name in a book and choose Show on map, from the dictionary popup or the highlight menu. The place is pinned on the map.
+- **Here and now**: shows the places mentioned on the current page and earlier in the chapter (EPUB books).
+  To avoid pinning characters, a single word is skipped when it is a common first name or a small place; Show on map still finds those.
+- Works fully offline, using a separate map pack.
+- Spoiler guard: hides places mentioned after your current position (on by default).
+- Gesture actions: Open map, Map: here and now.
+- Map: swipe to pan, zoom buttons and pinch to zoom, night mode.
+- Tap a pin to see its place card.
