@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.0
+
+**Map screen**
+- The symbols under the map, and their words, are bigger. When they don't fit on one line they stand on two, and the line under the map is higher only then, so the map is as big as it can be.
+- A scale in kilometres and miles, at the bottom left of the world map. It follows the zoom. Settings → Scale turns it off. Books' own maps have none.
+- A place whose spot is approximate has a dashed ring around a smaller symbol, and known places are drawn on top of it.
+- On a page that names no places, a card says which place was mentioned last, and goes by itself after 3 seconds. With Settings → Last Place Mentioned turned off there is no card, and the map opens on the chapter there.
+- Page, Chapter and Book can always be tapped. A page or chapter without places shows the map without any. In a PDF, which has no chapters to go by, the switch has only the views with places.
+
+**List of Places**
+- Opened from the map, it starts on the view the map shows: page, chapter or book. Tapping a place keeps that view.
+
 ## 2.1.0
 
 **World map**

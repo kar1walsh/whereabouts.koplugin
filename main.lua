@@ -432,6 +432,17 @@ function Whereabouts:fadeSwitch()
     return self.settings:readSetting("fade_switch") ~= false
 end
 
+-- Whether a page that names no place shows the last one mentioned: yes, until the
+-- reader turns it off. Then the map opens on the chapter there, and says nothing.
+function Whereabouts:lastMentioned()
+    return self.settings:readSetting("last_mentioned") ~= false
+end
+
+-- Whether the world map has a scale: yes, until the reader turns it off.
+function Whereabouts:mapScale()
+    return self.settings:readSetting("map_scale") ~= false
+end
+
 -- center nil: the map fits its pins. Only Show on Map passes a centre.
 -- opts: views, focus, home, fit_zoom, on_hold (see MapWidget) and view (becomes
 -- self.view, with the widget added). Returns the widget, or nil when it could not open.
@@ -450,6 +461,7 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             views = opts.views or nil,
             focus = opts.focus or nil,
             home = opts.home or nil,
+            first = opts.first,
             fit_zoom = opts.fit_zoom or nil,
             on_hold = opts.on_hold,
             on_list = function() self:guarded("openList") end,
@@ -463,6 +475,7 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
                 self.settings:flush()
             end,
             bold_labels = self.settings:isTrue("bold_names"),
+            scale = self:mapScale(),
             on_pin_tap = function(pin, others)
                 if others then self:choosePin(pin, others) else self:showPlaceCard(pin) end
             end,
@@ -521,11 +534,12 @@ end
 -- Map): the place to open on, { key, place, label, pos, found }; it is on the map
 -- in every view, and found is set when it is not in the book yet. map_id: the map
 -- the reader picked ("world" or a book map); nil: the one most places are on.
-function Whereabouts:openMap(scope, target, map_id)
+-- empty: "page" or "chapter", which may be shown without places, see bookModel.
+function Whereabouts:openMap(scope, target, map_id, empty)
     if not self:getPack() then return end -- also for its place list, on the book's map too
     local D = self:getBook()
     local at = self:at()
-    local view = { kind = "book", at = at, page = "", scope = scope, map_by_hand = map_id ~= nil }
+    local view = { kind = "book", at = at, page = "", scope = scope, map_by_hand = map_id ~= nil, empty = empty }
     for k, v in pairs(target or {}) do view[k] = v end
     if self:chapters():supported() then
         local ok, text = pcall(self:chapters().page_text, self:chapters(), true)
@@ -549,13 +563,15 @@ function Whereabouts:openMap(scope, target, map_id)
     local center = model.target and { lon = model.target.place.lon, lat = model.target.place.lat }
     local widget = self:showMap(model.pins, center, center and LOOKUP_ZOOM, model.title, {
         views = model.views, focus = model.focus, home = model.home, fit_zoom = model.fit_zoom,
+        first = model.target and model.target.place.key or nil,
         -- A place added by holding goes at a real position: not on the book's map.
         on_hold = not picture and function(lon, lat) self:guarded("addPlaceAt", lon, lat) end or nil,
         source = picture, wrap = not picture,
         on_maps = bookmap.active(D) and function() self:guarded("chooseShownMap") end or nil,
         view = view,
     })
-    if not widget or #model.pins > 0 then return end
+    if widget and model.note then widget:say(model.note) end
+    if not widget or #model.pins > 0 or model.views then return end
     if self.ai then
         info(_("No places yet. They will appear here as the scan goes on."))
         return
@@ -597,6 +613,7 @@ local VIEWS = { page = _("Page"), chapter = _("Chapter"), book = _("Book") }
 -- The last place named on the pages before this one, as a list of one mention
 -- (empty: none). story: the pins to choose from, if any. view.before keeps the texts.
 function Whereabouts:mentionedBefore(D, view, story)
+    if not self:lastMentioned() then return {} end
     local C = self:chapters()
     if not C:supported() then return {} end
     local wanted = {}
@@ -636,8 +653,9 @@ end
 -- What the map shows. It opens on the page being read: the places named there,
 -- or else the last one named before it. With neither it opens on the chapter,
 -- or else the whole book (view.scope says which).
--- Its switch goes to the other views that have places. false: none, see
--- MapWidget:update.
+-- Its switch goes to every view. A page or chapter without places shows none when the
+-- reader goes there (view.empty names it). A PDF has only the views with places.
+-- false: no switch, see MapWidget:update.
 -- The pin of the place Show on Map opened the map on (view.key), or nil.
 function Whereabouts:targetPin(D, view, pins)
     if not view.key then return nil end
@@ -667,10 +685,10 @@ function Whereabouts:bookModel(D, view)
     local page = viewmodel.page_mentions(D, view.at, view.page)
     -- A page that names no place, or only one far from the story, also gets the
     -- last place of the story named before it, and the map opens on that.
-    local earlier = false
+    local earlier, none = nil, #page == 0
     if #page == 0 or clear and #viewmodel.pins_of(story, page) == 0 then
         local before = self:mentionedBefore(D, view, story)
-        earlier = #before > 0
+        earlier = before[1]
         for _, m in ipairs(page) do before[#before + 1] = m end
         page = before
     end
@@ -686,29 +704,52 @@ function Whereabouts:bookModel(D, view)
             if not has(shown[s]) then shown[s][#shown[s] + 1] = target end
         end
     end
-    if scope == "page" and #shown.page == 0 then scope = "chapter" end
-    if scope == "chapter" and #shown.chapter == 0 then scope = "book" end
+    local empty = view.empty == scope and #shown[scope] == 0
+    if not empty then
+        view.empty = nil
+        if scope == "page" and #shown.page == 0 then scope = "chapter" end
+        if scope == "chapter" and #shown.chapter == 0 then scope = "book" end
+    end
     view.scope = scope
 
-    local views = {}
+    local views, paged = {}, self:chapters():supported()
     for _, other in ipairs(SCOPES) do
-        views[#views + 1] = { text = VIEWS[other], current = other == scope, empty = #shown[other] == 0,
-            callback = function() self:guarded("switchScope", other) end }
+        if paged or #shown[other] > 0 then
+            views[#views + 1] = { text = VIEWS[other], current = other == scope,
+                callback = function() self:guarded("switchScope", other) end }
+        end
     end
     local focus
-    if scope == "page" then
+    if empty then
+        focus = main or #in_chapter > 0 and in_chapter or pins -- where the story is
+    elseif scope == "page" then
         focus = clear and viewmodel.pins_of(story, page) or {}
         if #focus == 0 then focus = viewmodel.main_area(shown.page, page) end
         if focus and #focus == #shown.page then focus = nil end
     elseif scope == "chapter" then
         focus = main
     end
+    -- Said when the map opens on a place that is not on the page. Nothing is said when
+    -- the reader has turned Last Place Mentioned off.
+    local note
+    if empty then
+        note = self:lastMentioned() and { text = scope == "page" and _("No places on this page")
+            or _("No places in this chapter so far") } or nil
+    elseif scope == "page" and earlier and not target then
+        for _i, pin in ipairs(shown.page) do
+            if pin.place.key == earlier.key then
+                note = { above = none and _("No places on this page") or nil, text = _("Last Place Mentioned:"),
+                    name = pin.label or pin.place.name }
+            end
+        end
+    end
     local home = viewmodel.latest(D, view.at, focus or scope == "book" and story or shown[scope], page)
         or viewmodel.latest(D, view.at, shown[scope], page)
     return {
         target = target,
         pins = shown[scope],
-        title = target and target.place.name or scope == "page" and earlier and _("Last place mentioned") or "",
+        title = target and target.place.name or "",
+        note = note,
         views = views,
         focus = focus or false,
         home = target and target.place or home or false,
@@ -721,6 +762,7 @@ function Whereabouts:switchScope(scope)
     local view = self.view
     if not (view and view.kind == "book") then return end
     view.scope = scope
+    view.empty = scope
     -- Another view may live on another map, unless the reader picked one.
     local D = self:getBook()
     local map = not view.map_by_hand and not view.key and self:pickMap(D, view)
@@ -731,7 +773,8 @@ function Whereabouts:switchScope(scope)
         UIManager:show(InfoMessage:new{ text = T(_("Map changed to %1"), name), timeout = 2 })
         return
     end
-    self:refreshView()
+    local model = self:refreshView()
+    if model then view.widget:say(model.note) end
 end
 
 -- Re-renders the open map from self.view, without rescanning the book.
@@ -745,9 +788,10 @@ function Whereabouts:refreshView(refit)
         local model = self:bookModel(D, view)
         -- A map opened before a scan found anything goes to its first places,
         -- and one whose page or chapter has none left to the next view.
-        if #(view.widget.pins or {}) == 0 and #model.pins > 0 or view.scope ~= scope then refit = true end
+        if not view.widget.views and #model.pins > 0 or view.scope ~= scope then refit = true end
         view.widget:update{ pins = model.pins, title = model.title, views = model.views,
             focus = model.focus, home = model.home, fit_zoom = model.fit_zoom, refit = refit }
+        return model
     end
 end
 
