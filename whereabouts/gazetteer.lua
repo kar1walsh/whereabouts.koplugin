@@ -71,6 +71,27 @@ function Gazetteer:lookup(norm)
     return rows
 end
 
+-- Towns whose name goes on after norm, two words or more: "east glacier" finds
+-- East Glacier Park. Only those with people in them: creeks, monuments and lost
+-- towns are called after everything. None when a place has
+-- just that name. Never their own name, so is_primary is 0.
+local START_SQL = SQL:gsub("n%.norm = %?", "n.norm >= ? AND n.norm < ?")
+    .. " AND p.kind = 'town' AND p.population > 0 LIMIT 40"
+function Gazetteer:lookup_start(norm)
+    if not norm:find(" ", 1, true) or self:has(norm) then return {} end
+    -- "!" is the character after the space.
+    local ok, rows = pcall(self.pack.places_db.rows, self.pack.places_db, START_SQL, norm .. " ", norm .. "!")
+    if not ok then error(M.DB_ERROR .. tostring(rows), 0) end
+    local out, seen = {}, {}
+    for _, r in ipairs(rows) do
+        if not seen[r.id] then
+            seen[r.id], r.is_primary = true, 0
+            out[#out + 1] = r
+        end
+    end
+    return out
+end
+
 function Gazetteer:has(norm)
     return #self:lookup(norm) > 0
 end

@@ -434,6 +434,8 @@ return {
                 for _i, p in ipairs(with_text) do
                     local found = scan.find(self.matcher, function(n) return self:placesFor(n) end, p.text, step,
                         function(n) return self:featuresFor(n) end)
+                    for _j, r in ipairs(scan.longer(found, p.text, function(n) return self.gaz:lookup_start(n) end,
+                        self.pack.fold.fold, step)) do found[#found + 1] = r end
                     for _j, r in ipairs(found) do
                         if r.single then self:addCities(r) end
                         results[#results + 1] = { norm = r.norm, text = r.text, rows = r.rows, ch = p.ch,

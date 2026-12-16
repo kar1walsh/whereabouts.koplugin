@@ -76,6 +76,50 @@ function scan.find(matcher, places_for, text, step, features_for)
     return results, info or { people = {}, lower = {} }
 end
 
+-- Names the text has in short: "Glacier" was found (a town of its own), but the
+-- text says "East Glacier", which is how East Glacier Park begins. For each result
+-- of scan.find with capitalised words beside it, the longest such name, as another
+-- result. starts_with(norm): the places whose name goes on after norm.
+function scan.longer(results, text, starts_with, fold, step)
+    local out, cache = {}, {}
+    local WORD = "[A-Z\195-\223][%w'\128-\255]*" -- not the quotation marks (226)
+    for _, r in ipairs(results) do
+        local from, to = r.start, r.start + #r.text - 1
+        local starts, stops = { from }, { to }
+        for i = 1, 2 do
+            local at = text:sub(math.max(1, starts[i] - 40), starts[i] - 1):match("%f[%w\128-\255]()" .. WORD .. " $")
+            if not at then break end
+            starts[i + 1] = math.max(1, starts[i] - 40) + at - 1
+        end
+        for i = 1, 2 do
+            local stop = text:match("^ " .. WORD .. "()", stops[i] + 1)
+            if not stop then break end
+            stops[i + 1] = stop - 1
+        end
+        local found
+        for words = #starts + #stops - 2, 1, -1 do
+            for before = math.min(words, #starts - 1), math.max(0, words - #stops + 1), -1 do
+                local a, b = starts[before + 1], stops[words - before + 1]
+                local written = text:sub(a, b)
+                local norm = fold(written)
+                if not found and not norm:find("^the ") then
+                    if not cache[norm] then
+                        if step then step() end
+                        cache[norm] = starts_with(norm)
+                    end
+                    if cache[norm][1] then
+                        local rows = {}
+                        for i, row in ipairs(cache[norm]) do rows[i] = plain_row(row) end
+                        found = { norm = norm, text = written, start = a, rows = rows, cue = r.cue }
+                    end
+                end
+            end
+        end
+        out[#out + 1] = found
+    end
+    return out
+end
+
 local function holds(list, m)
     for i = #list, 1, -1 do
         if list[i] == m then return true end
