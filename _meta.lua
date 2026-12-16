@@ -3,5 +3,5 @@ return {
     name = "whereabouts",
     fullname = _("Whereabouts"),
     description = _("Offline world map of the places in the book you are reading."),
-    version = "2.2.1",
+    version = "2.2.2",
 }

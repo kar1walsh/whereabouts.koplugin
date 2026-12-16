@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.2
+
+**Missing places**
+- Towns that a book calls by a shortened name are easier to find. If the book says "East Glacier", a scan now offers Gemini East Glacier Park Village in Montana. Before, it offered only "Glacier", a town in Washington state.
+
 ## 2.2.1
 
 **Missing places**
