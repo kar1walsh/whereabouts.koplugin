@@ -1,13 +1,14 @@
 -- Full-screen offline map: tiles from tilesource, pins from viewmodel, and a bar of buttons (mapbar.lua).
 -- MapWidget:new{ source = T, pins = {...}, center = {lon, lat}, zoom = z, title = string,
---                views = { { text = s, current = bool, empty = bool, callback = fn }, ... }, focus = {...},
+--                views = { { text = s, current = bool, callback = fn }, ... }, focus = {...},
 --                home = { lon =, lat = }, fit_zoom = z,
 --                on_pin_tap = fn(pin), on_hold = fn(lon, lat), on_close = fn, wrap = bool }
 -- wrap false: the map is a book's map picture (pictiles.lua), not repeated sideways.
 -- With center nil the view fits the pins of focus, or all of them without it, no
 -- closer than fit_zoom. The + button goes to home, until the reader moves the map.
--- views: the switch in the bar; empty ones are grey. With views the title is in the map's
--- corner ("" for none), without them in the bar.
+-- views: the switch in the bar. With views there is no title,
+-- without them in the bar.
+-- scale: false for none.
 -- MapWidget:update{ pins, title, views, focus, home, fit_zoom, refit } replaces the given fields and re-renders,
 -- refitting when refit is true (false removes a field).
 -- Device-only (KOReader UI modules); the specs only check that this file parses.
@@ -23,6 +24,7 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local Widget = require("ui/widget/widget")
 local _ = require("gettext")
+local T = require("ffi/util").template
 local MapBar = require("whereabouts/mapbar")
 local geo = require("whereabouts/geo")
 local mapsymbols = require("whereabouts/mapsymbols")
@@ -39,6 +41,9 @@ local COUNTRY_SIZE = { wide = 10, normal = 10, small = 7 } -- letters of the cou
 local COUNTRY_GROWS = { 1.5, 2.2 }
 local FADE = 0.55 -- how far the world map fades behind the book's places (0: not, 1: to white)
 local CAPITAL = 0.72 -- height of a capital, of the size of the letters
+local SCALE_W, SCALE_SIZE = 110, 12 -- the longest line of the scale, and its letters
+local NOTE_TIME = 3 -- seconds a note stays
+local KM_PER_MILE = 1.609344
 local DIR = debug.getinfo(1, "S").source:match("^@(.*/)") or ""
 
 -- Paints the pre-composed map buffer.
@@ -51,6 +56,7 @@ function MapCanvas:paintTo(bb, x, y)
     if self.map.map_bb then
         bb:blitFrom(self.map.map_bb, x, y, 0, 0, self.dimen.w, self.dimen.h)
     end
+    self.map:_paintNote(bb, x, y)
 end
 
 -- The strip with the key to the markers.
@@ -84,8 +90,9 @@ local MapWidget = InputContainer:extend{
     dithered = true, -- greyscale tiles: ask UIManager for dithered refreshes
 }
 
--- The line between the map and the bar: its height and the size of its letters.
-local KEY_H, KEY_SIZE = 33, 15
+-- The strip between the map and the bar: its height, its height when the symbols need
+-- two lines (only then, so the map gets the room) and the size of its letters.
+local KEY_H, KEY_H_TWO, KEY_SIZE = 33, 42, 15
 
 function MapWidget:_measure()
     self.screen_w = Screen:getWidth()
@@ -97,7 +104,6 @@ end
 function MapWidget:init()
     self:_measure()
     self.row_h = Screen:scaleBySize(60)
-    self.key_h = Screen:scaleBySize(KEY_H)
 
     self.pin_r = Screen:scaleBySize(6)
     self.ring_w = Screen:scaleBySize(2)
@@ -138,6 +144,7 @@ end
 -- the canvas, the map buffer and the gesture ranges to match.
 function MapWidget:_layout()
     self.bar_h = self.row_h
+    self.key_h = Screen:scaleBySize(self.key_two and KEY_H_TWO or KEY_H)
     local map_h = self.screen_h - self.bar_h - self.key_h
     if self.map_bb and self.map_h ~= map_h then
         self.map_bb:free()
@@ -223,13 +230,54 @@ function MapWidget:_constrain()
     end
 end
 
+-- Gives the symbols of this view one line, or the higher strip when they need two. The
+-- answer is always for the larger map, over the low strip: were it for the map as it is,
+-- a symbol at the bottom edge could make the strip go up and down with every redraw.
+-- The map gets taller or shorter at the bottom; what is on it stays where it is.
+function MapWidget:_sizeKey()
+    local map_h, cx, cy = self.map_h, self.cx, self.cy
+    self.map_h = self.screen_h - self.bar_h - Screen:scaleBySize(KEY_H)
+    self.cy = cy + (self.map_h - map_h) / 2
+    self:_constrain()
+    self.key_items = self:_keyItems()
+    local two = not self:_fitsOneLine(self.key_items)
+    local low_h, low_cy = self.map_h, self.cy
+    self.map_h = map_h
+    if two and self.key_two then
+        self.cx, self.cy = cx, cy
+    elseif two or self.key_two then
+        self.key_two = two
+        self:_layout()
+        self.cy = low_cy + (self.map_h - low_h) / 2
+        self:_constrain()
+    end
+end
+
+-- Calls set, which fits the view to the size of the map, and once more if the symbols
+-- of that view take room from the map. It starts from the low strip every time, so the
+-- same places always give the same view.
+function MapWidget:_fitWith(set)
+    if self.key_two then
+        self.key_two = false
+        self:_layout()
+    end
+    set()
+    self:_sizeKey()
+    if self.key_two then
+        set()
+        self:_sizeKey()
+    end
+end
+
 -- Where the map opens: all of a book's map, otherwise the focus or the pins.
 function MapWidget:_fitView()
     if self.source.whole_view then
         self.moved = false
         local s = self.source
-        self:_setView(0, 0, require("whereabouts/picgeo").whole_zoom(s.w, s.h, self.map_w, self.map_h,
-            s.min_zoom, s.max_zoom))
+        self:_fitWith(function()
+            self:_setView(0, 0, require("whereabouts/picgeo").whole_zoom(s.w, s.h, self.map_w, self.map_h,
+                s.min_zoom, s.max_zoom))
+        end)
         return true
     end
     return self:_fitPins(self.focus or self.pins, self.fit_zoom)
@@ -248,13 +296,21 @@ function MapWidget:_fitPins(pins, max_zoom)
     end
     for _, pin in ipairs(pins) do add(pin.place.lon, pin.place.lat) end
     if #points == 0 then return false end
-    local lon, lat, z = geo.fit(points, self.map_w, self.map_h,
-        self.source.min_zoom, math.min(max_zoom or self.source.max_zoom, self.source.max_zoom), Screen:scaleBySize(48))
-    self:_setView(lon, lat, z)
+    self:_fitWith(function()
+        local lon, lat, z = geo.fit(points, self.map_w, self.map_h,
+            self.source.min_zoom, math.min(max_zoom or self.source.max_zoom, self.source.max_zoom), Screen:scaleBySize(48))
+        self:_setView(lon, lat, z)
+    end)
     return true
 end
 
 -- Rendering ------------------------------------------------------------------
+
+local function approximate(pin)
+    -- On a book's own map its fictional places are where the map draws them.
+    if pin.place.on_book_map then return pin.place.approximate end
+    return pin.place.fictional or pin.place.approximate
+end
 
 local function overlaps(a, b)
     return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h
@@ -330,7 +386,7 @@ function MapWidget:_placeLabel(hit, boxes)
         spots[#spots + 1] = { sx + gap, top }
         spots[#spots + 1] = { sx - gap - w, top }
     else
-        local outer = mapsymbols.radius(symbol, self.pin_r) + self.ring_w
+        local outer = mapsymbols.radius(symbol, self.pin_r, approximate(hit.pin)) + self.ring_w
         spots = { { sx + outer + pad, top }, { sx - outer - pad - w, top }, { left, sy - outer - h }, { left, sy + outer } }
     end
     for _, at in ipairs(spots) do
@@ -418,37 +474,50 @@ function MapWidget:_countryNames(left, top, boxes)
     return names
 end
 
-local function approximate(pin)
-    -- On a book's own map its fictional places are where the map draws them.
-    if pin.place.on_book_map then return pin.place.approximate end
-    return pin.place.fictional or pin.place.approximate
+-- Calls fn(sx, sy) for every copy of (lon, lat) across the wrapped world within
+-- margin of the screen.
+function MapWidget:_eachCopy(lon, lat, margin, fn)
+    local px, py = geo.project(lon, lat, self.z)
+    local sy = math.floor(py - math.floor(self.cy - self.map_h / 2) + 0.5)
+    local sx = math.floor(px - math.floor(self.cx - self.map_w / 2) + 0.5)
+    if sy + margin < 0 or sy - margin >= self.map_h then return end
+    if self.wrap == false then -- one picture, one copy
+        if sx + margin >= 0 and sx - margin < self.map_w then fn(sx, sy) end
+        return
+    end
+    local world = geo.TILE * 2 ^ self.z
+    sx = sx - math.floor((sx + margin) / world) * world -- leftmost copy not left of the screen
+    while sx - margin < self.map_w do
+        fn(sx, sy)
+        sx = sx + world
+    end
 end
 
--- The markers on the screen, in the order of the key: { text, symbol, hollow }.
+-- The markers on the screen, in the order of the key: { text, symbol }. Without a
+-- symbol: the ring of the approximate ones.
 function MapWidget:_keyItems()
-    local here, hollow = {}, false
-    for _i, hit in ipairs(self.hits or {}) do
-        for _j, pin in ipairs(hit.all or { hit.pin }) do
-            if not symbols.AREA[pin.symbol] then
+    local here, ring = {}, false
+    for _i, pin in ipairs(self.hide_pins and {} or self.sorted_pins) do
+        if not symbols.AREA[pin.symbol] then
+            self:_eachCopy(pin.place.lon, pin.place.lat, self.pin_r + self.ring_w, function()
                 here[pin.symbol] = true
-                hollow = hollow or approximate(pin)
-            end
+                ring = ring or approximate(pin)
+            end)
         end
     end
     local items = {}
     for _i, symbol in ipairs(symbols.ORDER) do
         if here[symbol] then items[#items + 1] = { KEY[symbol], symbol } end
     end
-    if hollow then items[#items + 1] = { _("Approximate"), "town", true } end
+    if ring then items[#items + 1] = { _("Approximate") } end
     return items
 end
 
--- The key: a strip of one line between the map and the bar.
+-- The key: a strip between the map and the bar.
 function MapWidget:_paintKey(bb, x, y)
     bb:paintRect(x, y, self.map_w, self.key_h, Blitbuffer.COLOR_WHITE)
     bb:paintRect(x, y, self.map_w, Screen:scaleBySize(1), Blitbuffer.COLOR_BLACK)
-    local items, pad = self:_keyItems(), self.label_pad
-    local hollow = #items > 0 and items[#items][3]
+    local items = self.key_items or {}
     local switches, used = self:_switches()
     local width_left, left = self.map_w - used, x + used
     for _i, s in ipairs(switches) do self:_paintSwitch(bb, x, y, s) end
@@ -462,33 +531,158 @@ function MapWidget:_paintKey(bb, x, y)
         return
     end
     if #items == 0 then return end
-    -- Smaller letters and markers when the line is too long.
-    for size = KEY_SIZE, 8, -1 do
-        -- The markers shrink less than the letters.
-        local r = self.pin_r * (size + KEY_SIZE) / 2 / 13
-        if size < KEY_SIZE and hollow then items[#items][1] = _("Approx.") end
-        local outer, width = mapsymbols.radius("city", r), 0
-        for _i, item in ipairs(items) do
-            item.tw = TextWidget:new{ text = item[1], face = Font:getFace("cfont", size) }
-            item.w = 2 * outer + pad + item.tw:getSize().w
-            width = width + item.w
-        end
-        local gap = math.min(4 * pad, math.floor((width_left - width) / (#items + 1)))
-        if gap >= pad or size == 8 then
-            local at = left + math.floor((width_left - width - gap * (#items - 1)) / 2)
-            local mid = y + math.floor(self.key_h / 2)
-            for _i, item in ipairs(items) do
-                mapsymbols.draw(bb, item[2], at + outer, mid, r, 0, item[3])
-                item.tw:paintTo(bb, at + 2 * outer + pad, mid - math.floor(item.tw:getSize().h / 2))
-                at = at + item.w + gap
-            end
-        end
-        for _i, item in ipairs(items) do item.tw:free() end
-        if gap >= pad then return end
+    -- On one line if they fit. If not, on two, smaller only when those are too long as well.
+    if not self.key_two and self:_paintKeyItems(bb, left, y, width_left, items, 1, KEY_SIZE) then return end
+    for size = KEY_SIZE - 1, 8, -1 do
+        if self:_paintKeyItems(bb, left, y, width_left, items, 2, size, size == 8) then return end
     end
 end
 
+-- Whether the items have room on one line beside the switches.
+function MapWidget:_fitsOneLine(items)
+    if #items == 0 then return true end
+    local switches, used = self:_switches()
+    for _i, s in ipairs(switches) do s.tw:free() end
+    return self:_paintKeyItems(nil, used, 0, self.map_w - used, items, 1, KEY_SIZE)
+end
+
+-- Paints the key's items on one line or two, always from the same spot beside the
+-- switches, so that they do not jump about from view to view. Two lines stand in
+-- columns. False, with nothing painted, when they do not fit at this size, unless
+-- must is set. Without bb it only says whether they fit.
+function MapWidget:_paintKeyItems(bb, x, y, w, items, lines, size, must)
+    local pad, r = self.label_pad, self.pin_r * size / 13
+    local outer = mapsymbols.radius("city", r)
+    -- An odd one goes to the second line: Approximate, the widest, is then in the last column.
+    local first = lines == 1 and #items or math.floor(#items / 2)
+    local columns = #items - (lines == 1 and 0 or first)
+    local widths, total = {}, 0
+    for i, item in ipairs(items) do
+        item.tw = TextWidget:new{ text = item[1], face = Font:getFace("cfont", size) }
+        item.line = i <= first and 1 or 2
+        item.column = i <= first and i or i - first
+        widths[item.column] = math.max(widths[item.column] or 0, 2 * outer + pad + item.tw:getSize().w)
+    end
+    for _i, width in ipairs(widths) do total = total + width end
+    local gap = math.min(4 * pad, math.floor((w - total) / (columns + 1)))
+    local fits = gap >= pad or must
+    if fits and bb then
+        local at = { x + gap }
+        for c = 2, columns do at[c] = at[c - 1] + widths[c - 1] + gap end
+        for _i, item in ipairs(items) do
+            local left = at[item.column]
+            -- Two lines stand a little apart from the edges of the strip.
+            local mid = y + math.floor(self.key_h * (lines == 1 and 0.5 or item.line == 1 and 0.28 or 0.74))
+            if item[2] then mapsymbols.draw(bb, item[2], left + outer, mid, r, 0)
+            else mapsymbols.ring(bb, left + outer, mid, r) end
+            item.tw:paintTo(bb, left + 2 * outer + pad, mid - math.floor(item.tw:getSize().h / 2))
+        end
+    end
+    for _i, item in ipairs(items) do item.tw:free() end
+    return fits
+end
+
+-- The scale: kilometres over the line, miles under it, for the middle of the map (a
+-- flat map stretches towards the poles). nil for a book's own map, where no scale is
+-- known, and when the reader has turned it off.
+function MapWidget:_scale()
+    if self.wrap == false or self.scale == false then return nil end
+    local _lon, lat = geo.unproject(self.cx, self.cy, self.z)
+    local px = 1 / geo.km_per_px(lat, self.z)
+    local longest = Screen:scaleBySize(SCALE_W)
+    local km = geo.round_length(longest / px)
+    local mi = geo.round_length(longest / px / KM_PER_MILE)
+    return { km = km, km_w = math.floor(km * px + 0.5), mi = mi, mi_w = math.floor(mi * KM_PER_MILE * px + 0.5) }
+end
+
+-- What lies over the map: the scale at the bottom left, as in an atlas. Each has x, y,
+-- w, h and paint(bb).
+function MapWidget:_overlays()
+    local list, margin = {}, Screen:scaleBySize(8)
+    local s = self:_scale()
+    if s then
+        local face = Font:getFace("cfont", SCALE_SIZE)
+        local thick, tick, gap = Screen:scaleBySize(2), Screen:scaleBySize(4), Screen:scaleBySize(2)
+        local km = TextWidget:new{ text = T(_("%1 km"), s.km), face = face }
+        local mi = TextWidget:new{ text = T(_("%1 mi"), s.mi), face = face }
+        local km_w, mi_w = km:getSize().w, mi:getSize().w
+        local letters, long = km:getSize().h, math.max(s.km_w, s.mi_w)
+        -- Each number stands at its own mark.
+        local km_x = math.max(0, s.km_w - math.floor((thick + km_w) / 2))
+        local mi_x = math.max(0, s.mi_w - math.floor((thick + mi_w) / 2))
+        local b = { x = margin, h = 2 * (letters + gap) + thick, w = math.max(long, km_x + km_w, mi_x + mi_w) }
+        b.y = self.map_h - margin - b.h
+        b.paint = function(bb)
+            local mid = b.y + letters + gap
+            local function lines(colour, d)
+                local function rect(x, y, w, h) bb:paintRect(x - d, y - d, w + 2 * d, h + 2 * d, colour) end
+                rect(b.x, mid, long, thick)
+                rect(b.x, mid - tick, thick, 2 * tick + thick)
+                rect(b.x + s.km_w - thick, mid - tick, thick, tick)
+                rect(b.x + s.mi_w - thick, mid + thick, thick, tick)
+            end
+            lines(Blitbuffer.COLOR_WHITE, Screen:scaleBySize(2))
+            paintOutlined(bb, km, b.x + km_x, b.y)
+            paintOutlined(bb, mi, b.x + mi_x, mid + thick + gap)
+            lines(Blitbuffer.COLOR_BLACK, 0)
+        end
+        b.free = function() km:free() mi:free() end
+        list[#list + 1] = b
+    end
+    return list
+end
+
+-- A note over the map that goes by itself: { above = string or nil, text, name = string or nil }.
+-- nil takes away the one there is.
+function MapWidget:say(note)
+    if self.note_off then UIManager:unschedule(self.note_off) end
+    local old = self.note and self.note_box
+    self.note, self.note_box, self.note_off = note, nil, nil
+    if note then
+        self.note_off = function() self:say(nil) end
+        UIManager:scheduleIn(NOTE_TIME, self.note_off)
+    end
+    -- The box is known once it is painted.
+    UIManager:setDirty(self, function() return "ui", self.note_box or old or self.dimen end)
+end
+
+-- The note: a white card at the bottom of the map, near the buttons, where one looks.
+function MapWidget:_paintNote(bb, x, y)
+    local note = self.note
+    if not note then return end
+    local margin, side, edge = Screen:scaleBySize(10), Screen:scaleBySize(18), Screen:scaleBySize(8)
+    local line = Screen:scaleBySize(1)
+    local above = note.above and TextWidget:new{ text = note.above, face = Font:getFace("cfont", 14) }
+    local text = TextWidget:new{ text = note.name and note.text .. " " or note.text, face = Font:getFace("cfont", 17) }
+    local room = self.map_w - 2 * (margin + side) - text:getSize().w
+    local name = TextWidget:new{ text = note.name or "", face = Font:getFace("cfont", 17), bold = true, max_width = math.max(room, 1) }
+    local above_w, above_h = 0, 0
+    if above then above_w, above_h = above:getSize().w, above:getSize().h end
+    local text_w = text:getSize().w + name:getSize().w
+    local text_h = math.max(text:getSize().h, name:getSize().h)
+    local w, h = math.max(above_w, text_w) + 2 * side, above_h + text_h + 2 * edge
+    local left, top = math.floor((self.map_w - w) / 2), self.map_h - margin - h
+    -- Over the scale there is no room beside it: above it then.
+    local scale = self.scale_box
+    if scale and left < scale.x + scale.w + margin then top = scale.y - margin - h end
+    left, top = x + left, y + top
+    local r = Screen:scaleBySize(14)
+    bb:paintRoundedRect(left, top, w, h, Blitbuffer.COLOR_BLACK, r)
+    bb:paintRoundedRect(left + line, top + line, w - 2 * line, h - 2 * line, Blitbuffer.COLOR_WHITE, r - line)
+    if above then
+        above:paintTo(bb, left + math.floor((w - above_w) / 2), top + edge)
+        above:free()
+    end
+    local at = left + math.floor((w - text_w) / 2)
+    text:paintTo(bb, at, top + edge + above_h)
+    name:paintTo(bb, at + text:getSize().w, top + edge + above_h)
+    text:free()
+    name:free()
+    self.note_box = Geom:new{ x = left, y = top, w = w, h = h }
+end
+
 function MapWidget:_render()
+    self:_sizeKey()
     if not self.map_bb then
         self.map_bb = Blitbuffer.new(self.map_w, self.map_h, Blitbuffer.TYPE_BB8)
     end
@@ -500,27 +694,9 @@ function MapWidget:_render()
         if tile then bb:blitFrom(tile, t.dx, t.dy) end
     end
 
-    local world = geo.TILE * 2 ^ self.z
     local left = math.floor(self.cx - self.map_w / 2)
     local top = math.floor(self.cy - self.map_h / 2)
     local outer = self.pin_r + self.ring_w
-
-    -- Calls fn(sx, sy) for every copy of (lon, lat) across the wrapped world within
-    -- margin of the screen.
-    local function each_copy(lon, lat, margin, fn)
-        local px, py = geo.project(lon, lat, self.z)
-        local sy = math.floor(py - top + 0.5)
-        local sx = math.floor(px - left + 0.5)
-        if self.wrap == false then -- one picture, one copy
-            if sx + margin >= 0 and sx - margin < self.map_w and sy + margin >= 0 and sy - margin < self.map_h then fn(sx, sy) end
-            return
-        end
-        sx = sx - math.floor((sx + margin) / world) * world -- leftmost copy not left of the screen
-        while sx - margin < self.map_w do
-            if sy + margin >= 0 and sy - margin < self.map_h then fn(sx, sy) end
-            sx = sx + world
-        end
-    end
 
     -- Screen position of each pin, every copy across the wrapped world that is on screen.
     self.hits = {}
@@ -542,7 +718,7 @@ function MapWidget:_render()
     end
     for _, pin in ipairs(self.hide_pins and {} or self.sorted_pins) do
         local area = symbols.AREA[pin.symbol] or false
-        each_copy(pin.place.lon, pin.place.lat, outer, function(sx, sy)
+        self:_eachCopy(pin.place.lon, pin.place.lat, outer, function(sx, sy)
             -- A pin that touches one named more often belongs to it, until
             -- zooming in gives it room. The name of an area can go elsewhere.
             if not area and join(pin, sx, sy) then
@@ -553,24 +729,16 @@ function MapWidget:_render()
         end)
     end
 
-    local boxes = {}
-    if self.views and self.title and self.title ~= "" then
-        -- Reserve the title's corner so pin labels stay clear of it; painted last.
-        self.title_widget = self.title_widget or TextWidget:new{
-            text = self.title,
-            face = Font:getFace("cfont", 18),
-            bold = true,
-            max_width = self.map_w - 2 * self.label_pad,
-        }
-        local size = self.title_widget:getSize()
-        boxes[1] = { x = 0, y = 0, w = size.w + 2 * self.label_pad, h = size.h }
-    end
+    -- Names stay clear of the scale, which is painted last.
+    local boxes, overlays = {}, self:_overlays()
+    for i, b in ipairs(overlays) do boxes[i] = b end
+    self.scale_box = overlays[1]
     -- Pin labels also stay clear of every marker, but the places named most are labelled in any case.
     local labels = {}
     for i, box in ipairs(boxes) do labels[i] = box end
     for _, h in ipairs(self.hits) do
         if not h.area then
-            local r = mapsymbols.radius(h.pin.symbol, self.pin_r) + self.ring_w
+            local r = mapsymbols.radius(h.pin.symbol, self.pin_r, approximate(h.pin)) + self.ring_w
             boxes[#boxes + 1] = { x = h.x - r, y = h.y - r, w = 2 * r, h = 2 * r }
         end
     end
@@ -600,14 +768,22 @@ function MapWidget:_render()
         tw:free()
     end
     -- A full pin always has its name. The rest are small dots: zoom in to see.
-    for _, d in ipairs(dots) do
-        local r, edge = self.pin_r * 0.55, Screen:scaleBySize(1)
-        if symbols.AREA[d.pin.symbol] then mapsymbols.spot(bb, d.x, d.y, r, edge)
-        else mapsymbols.draw(bb, d.pin.symbol, d.x, d.y, r, edge, approximate(d.pin)) end
+    -- Guesses first, so that they never cover a known place.
+    for _, guess in ipairs({ true, false }) do
+        for _, d in ipairs(dots) do
+            local r, edge = self.pin_r * 0.55, Screen:scaleBySize(1)
+            if (approximate(d.pin) or false) == guess then
+                if symbols.AREA[d.pin.symbol] then mapsymbols.spot(bb, d.x, d.y, r, edge)
+                elseif guess then mapsymbols.ring(bb, d.x, d.y, r, edge)
+                else mapsymbols.draw(bb, d.pin.symbol, d.x, d.y, r, edge) end
+            end
+        end
     end
-    for _, h in ipairs(self.hits) do
-        if h.label and not h.area then
-            mapsymbols.draw(bb, h.pin.symbol, h.x, h.y, self.pin_r, self.ring_w, approximate(h.pin))
+    for _, guess in ipairs({ true, false }) do
+        for _, h in ipairs(self.hits) do
+            if h.label and not h.area and (approximate(h.pin) or false) == guess then
+                mapsymbols.draw(bb, h.pin.symbol, h.x, h.y, self.pin_r, self.ring_w, guess)
+            end
         end
     end
     for _, h in ipairs(self.hits) do
@@ -618,8 +794,9 @@ function MapWidget:_render()
             h.label, h.box = nil, h.area and box or nil
         end
     end
-    if self.title_widget then
-        paintOutlined(bb, self.title_widget, self.label_pad, 0)
+    for _, b in ipairs(overlays) do
+        b.paint(bb)
+        if b.free then b.free() end
     end
 end
 
@@ -664,7 +841,7 @@ function MapWidget:_switches()
     local pad, x = self.label_pad, 0
     for _i, s in ipairs(list) do
         s.tw = TextWidget:new{ text = s.text, face = Font:getFace("cfont", KEY_SIZE) }
-        s.h = math.floor(self.key_h * 0.6)
+        s.h = Screen:scaleBySize(20)
         s.w = 2 * s.h
         s.x, s.label_w = x, s.tw:getSize().w
         x = x + s.label_w + s.w + 3 * pad
@@ -741,14 +918,10 @@ function MapWidget:update(args)
     if args.pins ~= nil then self:_setPins(args.pins) end
     if args.title ~= nil and args.title ~= self.title then
         self.title = args.title
-        if self.title_widget then
-            self.title_widget:free()
-            self.title_widget = nil
-        end
     end
     if args.views ~= nil then self.views = args.views or nil end
     if args.views ~= nil or args.title ~= nil then self:_layout() end
-    for _i, field in ipairs({ "bold_labels", "fade_switch", "fade_map" }) do
+    for _i, field in ipairs({ "bold_labels", "fade_switch", "fade_map", "scale" }) do
         if args[field] ~= nil then self[field] = args[field] end
     end
     for _i, field in ipairs({ "focus", "home", "fit_zoom" }) do
@@ -772,10 +945,6 @@ function MapWidget:onSetRotationMode()
         if self.map_bb then
             self.map_bb:free()
             self.map_bb = nil
-        end
-        if self.title_widget then
-            self.title_widget:free()
-            self.title_widget = nil
         end
         self:_layout()
         self:_constrain()
@@ -866,10 +1035,8 @@ function MapWidget:onCloseWidget()
     end
     if self.map_under then self.map_under:free() end
     self.map_under = nil
-    if self.title_widget then
-        self.title_widget:free()
-        self.title_widget = nil
-    end
+    if self.note_off then UIManager:unschedule(self.note_off) end
+    self.note, self.note_off = nil, nil
     self.source:clear()
     if self.on_close then self.on_close() end
 end

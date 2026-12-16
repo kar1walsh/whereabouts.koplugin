@@ -1,11 +1,11 @@
 -- The bar under the map and the list: buttons at either end, and the views in
 -- one rounded switch between them. Every button keeps its place.
 -- MapBar:new{ width =, height =, y = (its place on the screen),
---             views = { { text =, current =, empty =, callback = }, ... } or nil,
+--             views = { { text =, current =, callback = }, ... } or nil,
 --             above = function(pos) for a tap between the top of the bar and the switch: true if it
 --                 was for what is above the bar, or nil,
 --             title = shown in place of the switch when there are no views,
---             left, right = { { icon = (one of MapBar.icons), off = greyed, callback = }, ... } }
+--             left, right = { { icon = (one of MapBar.icons), callback = }, ... } }
 -- Device-only, like mapwidget.lua.
 local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
@@ -16,7 +16,7 @@ local InputContainer = require("ui/widget/container/inputcontainer")
 local TextWidget = require("ui/widget/textwidget")
 local Screen = Device.screen
 
-local BLACK, WHITE, GREY = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE, Blitbuffer.COLOR_DARK_GRAY
+local BLACK, WHITE = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE
 local SWITCH_H = 0.7 -- of the height
 local MAX_TOOL = 1 / 8 -- of the width; the switch has at least the half in the middle
 
@@ -119,18 +119,18 @@ function MapBar:init()
     -- Each side's buttons share its space evenly, so neither side has a gap.
     local left_w, right_w = from_view / math.max(1, #self.left), from_view / math.max(1, #self.right)
     for i, b in ipairs(self.left) do
-        part((i - 1) * left_w, i * left_w, { icon = icons[b.icon], off = b.off, callback = not b.off and b.callback or nil })
+        part((i - 1) * left_w, i * left_w, { icon = icons[b.icon], callback = b.callback })
     end
     for i, b in ipairs(self.right) do
         local from = to_view + (i - 1) * right_w
-        part(from, from + right_w, { icon = icons[b.icon], off = b.off, callback = not b.off and b.callback or nil })
+        part(from, from + right_w, { icon = icons[b.icon], callback = b.callback })
     end
     self.from, self.to = from_view, to_view
     local views = self.views or {}
     local each = (self.to - self.from) / math.max(#views, 1)
     for i, view in ipairs(views) do
         local from = self.from + (i - 1) * each
-        part(from, from + each, { view = view, callback = not (view.current or view.empty) and view.callback or nil })
+        part(from, from + each, { view = view, callback = not view.current and view.callback or nil })
     end
 end
 
@@ -166,11 +166,11 @@ function MapBar:paintTo(bb, x, y)
     for _i, p in ipairs(self.parts) do
         local px = x + p.x
         if p.icon then
-            p.icon(bb, px + math.floor(p.w / 2), mid, Screen:scaleBySize(9), Screen:scaleBySize(2), p.off and GREY or BLACK)
+            p.icon(bb, px + math.floor(p.w / 2), mid, Screen:scaleBySize(9), Screen:scaleBySize(2), BLACK)
         else
             local current = p.view.current
             if current then bb:paintRoundedRect(px, top, p.w, h, BLACK, r) end
-            paintText(bb, p.view.text, 17, current, current and WHITE or p.view.empty and GREY or BLACK, px, p.w, mid)
+            paintText(bb, p.view.text, 17, current, current and WHITE or BLACK, px, p.w, mid)
         end
     end
 end

@@ -82,9 +82,11 @@ return {
 
         function Whereabouts:openList()
             if not self:getPack() then return end
-            self.list_scope = "book"
-            local rows = self:listRows()
-            if not rows[1] then
+            -- What the map under it shows: the page, the chapter or the book.
+            local view = self.view and self.view.kind == "book" and self.view
+            self.list_scope = view and self:chapters():supported() and view.scope or "book"
+            local rows, any = self:listRows()
+            if not any then
                 -- Says why there is nothing yet.
                 if not self.view then self:openMap() end
                 return
@@ -92,13 +94,15 @@ return {
             local PlaceList = require("whereabouts/placelist")
             local props = self.ui.doc_props or {}
             local title = props.display_title or props.title or ""
+            local scopes, none = self:listScopes()
             local list
             list = PlaceList:new{
                 title = title ~= "" and T(_("Places in %1"), title) or _("Places"),
                 rows = rows,
-                scopes = self:listScopes(),
+                scopes = scopes,
+                none = none,
                 by_kind = self:listByKind(),
-                page = self.list_page,
+                page = self.list_scope == "book" and self.list_page or 1,
                 heading = function(group) return HEADINGS[group] end,
                 where = function(pin) return self:listWhere(pin) end,
                 on_tap = function(pin) self:guarded("showFromList", pin) end,
@@ -141,17 +145,18 @@ return {
             if any then self.list:update{ rows = rows } else UIManager:close(self.list) end
         end
 
-        -- The map of the whole book, on the place tapped.
+        -- The map on the place tapped, showing what the list did: the page, the chapter or the book.
         function Whereabouts:showFromList(pin)
             local D = self:getBook()
             local shown = bookmap.pins(D, { pin }, self:mapInUse(D))[1]
             if not shown then return self:showPlaceCard(pin) end -- not on this map
+            local scope = self.list_scope or "book"
             if self.list then UIManager:close(self.list) end
             if self.view and self.view.kind == "book" then
-                self.view.scope = "book"
+                self.view.scope = scope
                 self:refreshView()
             else
-                self:openMap("book")
+                self:openMap(scope)
             end
             if self.view and self.view.widget then self.view.widget:goTo(shown.place, pin.symbol) end
         end

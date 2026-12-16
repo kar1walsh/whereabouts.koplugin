@@ -69,6 +69,27 @@ return {
                     end,
                 },
                 {
+                    text = _("Last Place Mentioned"),
+                    help_text = _("On a page that names no places, the map shows the last place mentioned before it, and says so for a moment. Turned off, the map opens on the chapter there."),
+                    checked_func = function() return self:lastMentioned() end,
+                    callback = function()
+                        self.settings:saveSetting("last_mentioned", not self:lastMentioned())
+                        self.settings:flush()
+                        self:refreshView()
+                    end,
+                },
+                {
+                    text = _("Scale"),
+                    help_text = _("Kilometres and miles in the corner of the world map. A book's own maps have none."),
+                    checked_func = function() return self:mapScale() end,
+                    callback = function()
+                        self.settings:saveSetting("map_scale", not self:mapScale())
+                        self.settings:flush()
+                        local view = self.view
+                        if view and view.widget then view.widget:update{ scale = self:mapScale() } end
+                    end,
+                },
+                {
                     text_func = function() return self:mapMenuText() end,
                     callback = function() self:mapMenuTap() end,
                 },

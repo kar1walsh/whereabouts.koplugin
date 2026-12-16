@@ -212,13 +212,13 @@ return {
         -- Opens the map again in the same view, on map_id (nil: the best one).
         function Whereabouts:reopenMap(map_id, target)
             local view = self.view
-            local scope = view and view.scope
+            local scope, empty = view and view.scope, view and view.empty
             if not target and view and view.key then
                 target = { key = view.key, place = view.place, label = view.label, pos = view.pos, found = view.found }
             end
             if view and view.widget then UIManager:close(view.widget) end
             self.view = nil
-            self:openMap(scope, target, map_id)
+            self:openMap(scope, target, map_id, empty)
         end
 
         -- The tile source of book map map_id (nil: the first), or nil when there is

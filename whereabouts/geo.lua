@@ -45,6 +45,20 @@ function geo.distance_km(lat1, lon1, lat2, lon2)
     return 6371.0088 * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 end
 
+-- Kilometres per pixel at a latitude.
+function geo.km_per_px(lat, z)
+    return 2 * pi * 6371.0088 * math.cos(rad(clamp_lat(lat))) / world(z)
+end
+
+-- The longest of 1, 2, 5, 10, 20, 50 and so on that is no longer than max.
+function geo.round_length(max)
+    local ten = 10 ^ math.floor(math.log(max) / math.log(10) + 1e-9)
+    for _, n in ipairs({ 5, 2 }) do
+        if n * ten <= max * (1 + 1e-9) then return n * ten end
+    end
+    return ten
+end
+
 -- Shortest longitude arc containing all points: returns start_lon, span (degrees).
 local function lon_arc(points)
     local lons = {}
