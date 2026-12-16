@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0
+
+**World map**
+- Every country has a name on the world map, in bold capitals, so countries and cities are easy to tell apart. When the map is zoomed far out, a small country with no room for its name appears once you zoom in.
+- A Fade Map switch, beside Places, makes the map paler so the book's places stand out. Countries with one of the places shown keep their names in black. It is off until you turn it on, it is not shown while Places is off, and books' own maps never have it.
+- Settings → Fade Map Switch removes the switch if you don't use it.
+
+**Map screen**
+- The line with the switches and symbols is bigger, and a tap just below a switch counts for the switch instead of Page or Chapter.
+- Capitals, cities and towns have the same lettering; the symbols tell them apart. Settings → Bold Place Names makes all the book's places bold.
+- With Places off, "Places Hidden" stands in the middle of the line.
+
 ## 2.0.0
 
 **Books with their own maps**

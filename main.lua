@@ -427,6 +427,11 @@ end
 
 -- Map ----------------------------------------------------------------------------
 
+-- Whether the map has a Fade Map switch: yes, until the reader takes it away.
+function Whereabouts:fadeSwitch()
+    return self.settings:readSetting("fade_switch") ~= false
+end
+
 -- center nil: the map fits its pins. Only Show on Map passes a centre.
 -- opts: views, focus, home, fit_zoom, on_hold (see MapWidget) and view (becomes
 -- self.view, with the widget added). Returns the widget, or nil when it could not open.
@@ -451,6 +456,12 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             on_maps = opts.on_maps,
             hide_pins = self.pins_hidden or false,
             on_pins_toggle = function(hidden) self.pins_hidden = hidden end,
+            fade_switch = self:fadeSwitch(),
+            fade_map = self.settings:isTrue("fade_map"),
+            on_fade_toggle = function(faded)
+                self.settings:saveSetting("fade_map", faded)
+                self.settings:flush()
+            end,
             bold_labels = self.settings:isTrue("bold_names"),
             on_pin_tap = function(pin, others)
                 if others then self:choosePin(pin, others) else self:showPlaceCard(pin) end
