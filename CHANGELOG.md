@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.1
+
+**Missing places**
+- Places that Gemini had found could be left off the map without a word. That no longer happens when:
+  - the book prints the name in capitals, as in a chapter heading;
+  - Gemini gives a longer name than the book does, such as "East Glacier Park" or "Browning, Montana" where the book says "East Glacier" or "Browning".
+- With Spoiler Guard on, a place now shows from the page that first names it. Before, it could stay hidden until a later mention.
+
 ## 2.2.0
 
 **Map screen**
