@@ -55,6 +55,20 @@ return {
                     end,
                 },
                 {
+                    text = _("Fade Map Switch"),
+                    help_text = _("Shows a switch on the real-world map that turns it grey, so that the book's places stand out. Not on a book's own maps."),
+                    checked_func = function() return self:fadeSwitch() end,
+                    callback = function()
+                        local show = not self:fadeSwitch()
+                        self.settings:saveSetting("fade_switch", show)
+                        -- Without the switch no map is faded, and with it back none is at first.
+                        self.settings:saveSetting("fade_map", false)
+                        self.settings:flush()
+                        local view = self.view
+                        if view and view.widget then view.widget:update{ fade_switch = show, fade_map = false } end
+                    end,
+                },
+                {
                     text_func = function() return self:mapMenuText() end,
                     callback = function() self:mapMenuTap() end,
                 },

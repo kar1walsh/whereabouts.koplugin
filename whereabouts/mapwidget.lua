@@ -34,6 +34,12 @@ local Screen = Device.screen
 local WORLD_ZOOM = 2
 local HOME_ZOOM = 5 -- + goes at least this close to home: about a country
 local ALWAYS_LABELLED = 3
+local COUNTRY_SIZE = { wide = 10, normal = 10, small = 7 } -- letters of the country names
+-- Times this, one and two zooms past the closest map: that one is enlarged, its city names with it.
+local COUNTRY_GROWS = { 1.5, 2.2 }
+local FADE = 0.55 -- how far the world map fades behind the book's places (0: not, 1: to white)
+local CAPITAL = 0.72 -- height of a capital, of the size of the letters
+local DIR = debug.getinfo(1, "S").source:match("^@(.*/)") or ""
 
 -- Paints the pre-composed map buffer.
 local MapCanvas = Widget:extend{
@@ -69,11 +75,17 @@ local MapWidget = InputContainer:extend{
     on_hold = nil,
     hide_pins = false, -- the reader has hidden the places to see the map's own names
     on_pins_toggle = nil, -- (hidden) after the reader hides or shows them
+    fade_switch = true, -- false: the reader wants no Fade Map switch
+    fade_map = false, -- the world map is grey, so that the places stand out
+    on_fade_toggle = nil, -- (faded) after the reader changes it
     bold_labels = false,
     on_close = nil,
     covers_fullscreen = true,
     dithered = true, -- greyscale tiles: ask UIManager for dithered refreshes
 }
+
+-- The line between the map and the bar: its height and the size of its letters.
+local KEY_H, KEY_SIZE = 33, 15
 
 function MapWidget:_measure()
     self.screen_w = Screen:getWidth()
@@ -85,7 +97,7 @@ end
 function MapWidget:init()
     self:_measure()
     self.row_h = Screen:scaleBySize(60)
-    self.key_h = Screen:scaleBySize(26)
+    self.key_h = Screen:scaleBySize(KEY_H)
 
     self.pin_r = Screen:scaleBySize(6)
     self.ring_w = Screen:scaleBySize(2)
@@ -175,6 +187,8 @@ function MapWidget:_bar()
         y = self.map_h + self.key_h,
         views = self.views,
         title = self.title,
+        -- The switches are small and just above: a finger a little low still means them.
+        above = function(pos) return self:_tapSwitch(pos) end,
         left = left,
         right = right,
     }
@@ -248,7 +262,7 @@ end
 
 -- Text with a thin white outline, as on a printed map: it reads well on any
 -- background and covers little of it.
-local function paintOutlined(bb, tw, x, y)
+local function paintOutlined(bb, tw, x, y, color)
     local d = Screen:scaleBySize(2)
     tw.fgcolor = Blitbuffer.COLOR_WHITE
     for dx = -d, d do
@@ -258,7 +272,7 @@ local function paintOutlined(bb, tw, x, y)
             end
         end
     end
-    tw.fgcolor = Blitbuffer.COLOR_BLACK
+    tw.fgcolor = color or Blitbuffer.COLOR_BLACK
     tw:paintTo(bb, x, y)
 end
 
@@ -279,10 +293,8 @@ local LETTERING = {
     region = { size = 12, spaced = true },
     water = { size = 14, italic = true },
     river = { size = 13, italic = true },
-    capital = { size = 14, bold = true },
-    city = { size = 14, bold = true },
 }
-local PLAIN = { size = 14 }
+local PLAIN = { size = 14 } -- capitals, cities and towns alike: the markers tell them apart
 
 function MapWidget:_labelWidget(text, symbol)
     local style = LETTERING[symbol] or PLAIN
@@ -341,6 +353,71 @@ end
 local KEY = { capital = _("Capital"), city = _("City"), town = _("Town"), nature = _("Nature"),
     historic = _("Historic"), river = _("River"), other = _("Other") }
 
+-- Country names, as atlases have them: bold capitals, so that they are not taken for
+-- the cities, which the map prints in small letters. Smaller than the book's places.
+function MapWidget:_countryGrows()
+    return COUNTRY_GROWS[self.z - (self.source.pack_max_zoom or self.z)] or 1
+end
+function MapWidget:_countryWidget(name, style)
+    return TextWidget:new{ text = style == "wide" and spaced(name) or Utf8Proc.uppercase_dumb(name),
+        face = Font:getFace("cfont", math.floor(COUNTRY_SIZE[style] * self:_countryGrows())), bold = true }
+end
+
+-- The picture of the map under its printed names; nil if it cannot be read.
+local function read_map_under()
+    local ok, bb = pcall(function() return require("ui/renderimage"):renderImageFile(DIR .. "countrydata.png") end)
+    if not ok or not bb or bb:getType() == Blitbuffer.TYPE_BB8 then return ok and bb or nil end
+    local grey = Blitbuffer.new(bb:getWidth(), bb:getHeight(), Blitbuffer.TYPE_BB8)
+    grey:blitFrom(bb)
+    bb:free()
+    return grey
+end
+
+-- Finds the country names for this view and takes the printed ones off the map.
+function MapWidget:_countryNames(left, top, boxes)
+    if self.wrap == false then return {} end -- a book's own map
+    local bb, pad = self.map_bb, Screen:scaleBySize(2)
+    if self.map_under == nil then self.map_under = read_map_under() or false end
+    if not self.map_under then return {} end -- the map's own names will have to do
+    self.country_names = self.country_names or require("whereabouts/countrynames").new(require("whereabouts/countrydata"))
+    self.country_sizes = self.country_sizes or {}
+    local skip = {}
+    for _i, hit in ipairs(self.hits) do
+        if hit.label and hit.pin.symbol == "country" and hit.pin.place.country then skip[hit.pin.place.country] = true end
+    end
+    local view = { left = left, top = top, w = self.map_w, h = self.map_h, z = self.z }
+    local names, off = self.country_names:place(view, {
+        boxes = boxes,
+        skip = skip,
+        measure = function(name, style)
+            local key = self:_countryGrows() .. style .. name
+            local size = self.country_sizes[key]
+            if not size then
+                local tw = self:_countryWidget(name, style)
+                -- Only capitals: no room is needed for the rest of the line.
+                local cap = math.ceil(tw.face.size * CAPITAL)
+                size = { tw:getSize().w + 2 * pad, cap + 2 * pad, math.floor(tw:getBaseline() - cap - pad) }
+                tw:free()
+                self.country_sizes[key] = size
+            end
+            return size[1], size[2]
+        end,
+        printed_at = function(box)
+            for y = box.y, box.y + box.h - 1, 2 do
+                for x = box.x, box.x + box.w - 1 do
+                    if bb:getPixel(x, y):getColor8().a < 20 then return true end
+                end
+            end
+            return false
+        end,
+    })
+    for _i, o in ipairs(off) do bb:blitFrom(self.map_under, o.x, o.y, o.sx, o.sy, o.w, o.h) end
+    for _i, n in ipairs(names) do
+        n.x, n.y = n.x + pad, n.y - self.country_sizes[self:_countryGrows() .. n.style .. n.name][3]
+    end
+    return names
+end
+
 local function approximate(pin)
     -- On a book's own map its fictional places are where the map draws them.
     if pin.place.on_book_map then return pin.place.approximate end
@@ -371,20 +448,25 @@ function MapWidget:_paintKey(bb, x, y)
     bb:paintRect(x, y, self.map_w, self.key_h, Blitbuffer.COLOR_WHITE)
     bb:paintRect(x, y, self.map_w, Screen:scaleBySize(1), Blitbuffer.COLOR_BLACK)
     local items, pad = self:_keyItems(), self.label_pad
-    local box = self:_switchBox()
-    local width_left, left = self.map_w - box.w, x + box.w
-    self:_paintSwitch(bb, x, y, box)
+    local hollow = #items > 0 and items[#items][3]
+    local switches, used = self:_switches()
+    local width_left, left = self.map_w - used, x + used
+    for _i, s in ipairs(switches) do self:_paintSwitch(bb, x, y, s) end
     if self.hide_pins then
-        local tw = TextWidget:new{ text = _("Places hidden"), face = Font:getFace("cfont", 13) }
+        local tw = TextWidget:new{ text = _("Places Hidden"), face = Font:getFace("cfont", KEY_SIZE) }
         local size = tw:getSize()
-        tw:paintTo(bb, left + math.floor((width_left - size.w) / 2), y + math.floor(self.key_h * 0.6) - math.floor(size.h / 2))
+        -- In the middle of the whole line, but never over the switches.
+        local at = math.max(left, x + math.floor((self.map_w - size.w) / 2))
+        tw:paintTo(bb, at, y + math.floor(self.key_h / 2) - math.floor(size.h / 2))
         tw:free()
         return
     end
     if #items == 0 then return end
     -- Smaller letters and markers when the line is too long.
-    for size = 13, 8, -1 do
-        local r = self.pin_r * size / 13
+    for size = KEY_SIZE, 8, -1 do
+        -- The markers shrink less than the letters.
+        local r = self.pin_r * (size + KEY_SIZE) / 2 / 13
+        if size < KEY_SIZE and hollow then items[#items][1] = _("Approx.") end
         local outer, width = mapsymbols.radius("city", r), 0
         for _i, item in ipairs(items) do
             item.tw = TextWidget:new{ text = item[1], face = Font:getFace("cfont", size) }
@@ -394,7 +476,7 @@ function MapWidget:_paintKey(bb, x, y)
         local gap = math.min(4 * pad, math.floor((width_left - width) / (#items + 1)))
         if gap >= pad or size == 8 then
             local at = left + math.floor((width_left - width - gap * (#items - 1)) / 2)
-            local mid = y + math.floor(self.key_h * 0.6)
+            local mid = y + math.floor(self.key_h / 2)
             for _i, item in ipairs(items) do
                 mapsymbols.draw(bb, item[2], at + outer, mid, r, 0, item[3])
                 item.tw:paintTo(bb, at + 2 * outer + pad, mid - math.floor(item.tw:getSize().h / 2))
@@ -507,6 +589,16 @@ function MapWidget:_render()
         local h = self.hits[i]
         if h.area and not h.label and join(h.pin, h.x, h.y) then table.remove(self.hits, i) end
     end
+    local names = self:_countryNames(left, top, boxes)
+    local faded = self.fade_map and self:_canFade()
+    if faded then bb:lightenRect(0, 0, self.map_w, self.map_h, FADE) end
+    -- The countries the reader is reading about keep their names in black.
+    local about = faded and self:_countriesOfPins() or {}
+    for _, n in ipairs(names) do
+        local tw = self:_countryWidget(n.name, n.style)
+        paintOutlined(bb, tw, n.x, n.y, faded and not about[n.code] and Blitbuffer.COLOR_GRAY_5 or nil)
+        tw:free()
+    end
     -- A full pin always has its name. The rest are small dots: zoom in to see.
     for _, d in ipairs(dots) do
         local r, edge = self.pin_r * 0.55, Screen:scaleBySize(1)
@@ -539,30 +631,59 @@ function MapWidget:togglePins()
     return true
 end
 
--- A small on/off switch labelled Places at the right end of the key line.
-function MapWidget:_switchBox()
-    local tw = TextWidget:new{ text = _("Places"), face = Font:getFace("cfont", 13) }
-    local pad = self.label_pad
-    local sw_h = math.floor(self.key_h * 0.6)
-    local sw_w = 2 * sw_h
-    local w = tw:getSize().w + pad + sw_w + 2 * pad
-    -- At the left end of the key line: the right end is just above Close.
-    return { x = 0, w = w, tw = tw, sw_w = sw_w, sw_h = sw_h, pad = pad }
+-- Fades the world map behind the places, or brings it back.
+function MapWidget:toggleFade()
+    self.fade_map = not self.fade_map
+    if self.on_fade_toggle then self.on_fade_toggle(self.fade_map) end
+    self:_refresh()
+    return true
 end
 
-function MapWidget:_paintSwitch(bb, x, y, box)
-    local pad, line = box.pad, Screen:scaleBySize(1)
-    local mid = y + math.floor(self.key_h * 0.55)
-    local tx = x + box.x + pad
-    box.tw:paintTo(bb, tx, mid - math.floor(box.tw:getSize().h / 2))
-    local sx = tx + box.tw:getSize().w + pad
-    local sy, r = mid - math.floor(box.sw_h / 2), math.floor(box.sw_h / 2)
-    local on = not self.hide_pins
-    bb:paintRoundedRect(sx, sy, box.sw_w, box.sw_h, Blitbuffer.COLOR_BLACK, r)
-    if not on then bb:paintRoundedRect(sx + line, sy + line, box.sw_w - 2 * line, box.sw_h - 2 * line, Blitbuffer.COLOR_WHITE, r - line) end
-    local kx = on and sx + box.sw_w - r or sx + r
-    bb:paintCircle(kx, mid, r - 2 * line, on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK)
-    box.tw:free()
+-- { [ISO code] = true } for every country with one of the places in it, on the screen or not.
+function MapWidget:_countriesOfPins()
+    local codes = {}
+    for _i, pin in ipairs(self.sorted_pins) do
+        if pin.place.country then codes[pin.place.country] = true end
+    end
+    return codes
+end
+
+-- There is something to fade, and something to fade it behind. A book's own map
+-- keeps its looks: the names on it are the book's.
+function MapWidget:_canFade()
+    return self.fade_switch and self.wrap ~= false and not self.hide_pins and #self.sorted_pins > 0
+end
+
+-- The small on/off switches at the left end of the key line: Places, then Fade Map
+-- when it would do something. The right end is just above Close.
+function MapWidget:_switches()
+    local list = { { text = _("Places"), on = not self.hide_pins, toggle = self.togglePins } }
+    if self:_canFade() then
+        list[2] = { text = _("Fade Map"), on = self.fade_map, toggle = self.toggleFade }
+    end
+    local pad, x = self.label_pad, 0
+    for _i, s in ipairs(list) do
+        s.tw = TextWidget:new{ text = s.text, face = Font:getFace("cfont", KEY_SIZE) }
+        s.h = math.floor(self.key_h * 0.6)
+        s.w = 2 * s.h
+        s.x, s.label_w = x, s.tw:getSize().w
+        x = x + s.label_w + s.w + 3 * pad
+    end
+    return list, x
+end
+
+function MapWidget:_paintSwitch(bb, x, y, s)
+    local pad, line = self.label_pad, Screen:scaleBySize(1)
+    local mid = y + math.floor(self.key_h / 2)
+    local tx = x + s.x + pad
+    s.tw:paintTo(bb, tx, mid - math.floor(s.tw:getSize().h / 2))
+    local sx = tx + s.label_w + pad
+    local r = math.floor(s.h / 2)
+    local sy = mid - r
+    bb:paintRoundedRect(sx, sy, s.w, s.h, Blitbuffer.COLOR_BLACK, r)
+    if not s.on then bb:paintRoundedRect(sx + line, sy + line, s.w - 2 * line, s.h - 2 * line, Blitbuffer.COLOR_WHITE, r - line) end
+    bb:paintCircle(s.on and sx + s.w - r or sx + r, mid, r - 2 * line, s.on and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK)
+    s.tw:free()
 end
 
 function MapWidget:_refresh()
@@ -627,7 +748,9 @@ function MapWidget:update(args)
     end
     if args.views ~= nil then self.views = args.views or nil end
     if args.views ~= nil or args.title ~= nil then self:_layout() end
-    if args.bold_labels ~= nil then self.bold_labels = args.bold_labels end
+    for _i, field in ipairs({ "bold_labels", "fade_switch", "fade_map" }) do
+        if args[field] ~= nil then self[field] = args[field] end
+    end
     for _i, field in ipairs({ "focus", "home", "fit_zoom" }) do
         if args[field] ~= nil then self[field] = args[field] or nil end
     end
@@ -690,11 +813,20 @@ function MapWidget:onHold(_, ges)
     return true
 end
 
--- Taps on the switch at the end of the key line hide or show the places.
+-- Taps on the switches at the left end of the key line.
+-- Turns the switch at pos; false if there is none.
+function MapWidget:_tapSwitch(pos)
+    local switches, used = self:_switches()
+    local hit
+    for _i, s in ipairs(switches) do
+        s.tw:free()
+        if pos.x >= s.x and pos.x < used then hit = s end
+    end
+    return hit ~= nil and (hit.toggle(self) or true)
+end
+
 function MapWidget:onTapKey(_, ges)
-    local box = self:_switchBox()
-    box.tw:free()
-    if ges.pos.x <= box.x + box.w then return self:togglePins() end
+    self:_tapSwitch(ges.pos)
     return true
 end
 
@@ -732,6 +864,8 @@ function MapWidget:onCloseWidget()
         self.map_bb:free()
         self.map_bb = nil
     end
+    if self.map_under then self.map_under:free() end
+    self.map_under = nil
     if self.title_widget then
         self.title_widget:free()
         self.title_widget = nil

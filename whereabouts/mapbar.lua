@@ -2,6 +2,8 @@
 -- one rounded switch between them. Every button keeps its place.
 -- MapBar:new{ width =, height =, y = (its place on the screen),
 --             views = { { text =, current =, empty =, callback = }, ... } or nil,
+--             above = function(pos) for a tap between the top of the bar and the switch: true if it
+--                 was for what is above the bar, or nil,
 --             title = shown in place of the switch when there are no views,
 --             left, right = { { icon = (one of MapBar.icons), off = greyed, callback = }, ... } }
 -- Device-only, like mapwidget.lua.
@@ -15,6 +17,7 @@ local TextWidget = require("ui/widget/textwidget")
 local Screen = Device.screen
 
 local BLACK, WHITE, GREY = Blitbuffer.COLOR_BLACK, Blitbuffer.COLOR_WHITE, Blitbuffer.COLOR_DARK_GRAY
+local SWITCH_H = 0.7 -- of the height
 local MAX_TOOL = 1 / 8 -- of the width; the switch has at least the half in the middle
 
 -- Icons, centred on (x, y): r is half their size, w the width of a line.
@@ -87,6 +90,7 @@ local MapBar = InputContainer:extend{
     y = 0,
     views = nil,
     title = nil,
+    above = nil,
     left = {},
     right = {},
     icons = icons,
@@ -151,7 +155,7 @@ function MapBar:paintTo(bb, x, y)
     local mid = y + math.floor(self.height / 2)
 
     local left, w = x + math.floor(self.from * self.width), math.floor((self.to - self.from) * self.width)
-    local h = math.floor(self.height * 0.7)
+    local h = math.floor(self.height * SWITCH_H)
     local top, r = mid - math.floor(h / 2), math.floor(h / 2)
     if self.views then
         bb:paintRoundedRect(left, top, w, h, BLACK, r)
@@ -173,6 +177,7 @@ end
 
 function MapBar:onTapMapBar(_, ges)
     local x = ges.pos.x - self.dimen.x
+    if self.above and ges.pos.y < self.dimen.y + self.height * (1 - SWITCH_H) / 2 and self.above(ges.pos) then return true end
     for _i, p in ipairs(self.parts) do
         if x >= p.x and x < p.x + p.w then
             if p.callback then p.callback() end
