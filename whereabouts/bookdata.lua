@@ -152,6 +152,17 @@ local function same_occurrence(a, b)
         and math.abs(a.off - b.off) <= bookdata.DUP_WINDOW
 end
 
+-- What mention to lacks of another copy of it. quote_off: where the passage ends,
+-- when that is further on than the mention.
+local function take_quote(to, from)
+    if not to.quote and from.quote then
+        to.quote = from.quote
+        local ends = from.quote_off or from.off
+        to.quote_off = ends > to.off and ends or nil
+    end
+    to.times = to.times or from.times
+end
+
 function bookdata.add_mention(D, m)
     if m.norm and bookdata.is_removed(D, m.norm) then return end
     local list = D.mentions
@@ -164,10 +175,10 @@ function bookdata.add_mention(D, m)
     while j >= 1 and list[j].ch == m.ch and m.off - list[j].off <= bookdata.DUP_WINDOW do
         if same_occurrence(list[j], m) then
             if list[j].off == m.off then
-                list[j].quote, list[j].times = list[j].quote or m.quote, list[j].times or m.times
+                take_quote(list[j], m)
                 return
             end
-            m.quote, m.times = m.quote or list[j].quote, m.times or list[j].times
+            take_quote(m, list[j])
             -- Stored one is earlier: replace it, but keep a page source (a
             -- rescan must not turn it into "scan", which clear_scanned drops).
             if list[j].source and list[j].source ~= "scan" then m.source = list[j].source end
@@ -180,7 +191,7 @@ function bookdata.add_mention(D, m)
     j = i + 1
     while j <= #list and list[j].ch == m.ch and list[j].off - m.off <= bookdata.DUP_WINDOW do
         if same_occurrence(list[j], m) then -- stored one is later
-            list[j].quote, list[j].times = list[j].quote or m.quote, list[j].times or m.times
+            take_quote(list[j], m)
             return
         end
         j = j + 1

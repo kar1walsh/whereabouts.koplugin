@@ -130,7 +130,7 @@ return {
             local top = join("\n", trimmed(pin.label), where, note)
             local view = self.view or {}
             local at = view.at or self:at(view.pos)
-            local details = viewmodel.details(place.key, viewmodel.visible(self:getBook(), at))
+            local details = viewmodel.details(place.key, viewmodel.visible(self:getBook(), at), at)
             local count = pin.count or 0
             return join("\n\n", top, details.quote and "“" .. details.quote .. "”",
                 join(" · ", count > 0 and T(N_("Mentioned once", "Mentioned %1 times", count), count),

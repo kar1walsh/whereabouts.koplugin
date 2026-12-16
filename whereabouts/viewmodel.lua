@@ -41,6 +41,12 @@ function viewmodel.capitalised(text)
     end))
 end
 
+-- A name that stands in capitals, as in a heading, is written as the place's own.
+local function label_of(text, place)
+    local name = place.name or ""
+    return viewmodel.capitalised(text ~= name and text == name:upper() and name or text)
+end
+
 -- One pin per place, in order of first mention, labelled as first written.
 function viewmodel.pins(D, mentions)
     local by_key, pins = {}, {}
@@ -49,7 +55,7 @@ function viewmodel.pins(D, mentions)
         if place then
             local pin = by_key[m.key]
             if not pin then
-                pin = { place = place, count = 0, label = viewmodel.capitalised(m.text) }
+                pin = { place = place, count = 0, label = label_of(m.text, place) }
                 by_key[m.key] = pin
                 pins[#pins + 1] = pin
             end
@@ -245,13 +251,15 @@ function viewmodel.latest(D, at, pins, page)
     return nil
 end
 
--- For the place card: the chapter the place first comes up in, and a quote.
-function viewmodel.details(key, mentions)
+-- For the place card: the chapter the place first comes up in, and a quote the
+-- reader has come to.
+function viewmodel.details(key, mentions, at)
     local out = {}
     for _, m in ipairs(mentions) do
         if m.key == key then
             out.ch = out.ch or m.ch
-            out.quote = out.quote or m.quote
+            local ahead = at and at.guard and m.quote_off and bookdata.before(at.pos, { ch = m.ch, off = m.quote_off })
+            out.quote = out.quote or not ahead and m.quote or nil
         end
     end
     return out

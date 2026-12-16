@@ -51,11 +51,17 @@ local function whole_words(text, s, e)
         and not (word_at(text, e, true) and word_at(text, e + 1))
 end
 
+-- Plain letters only, so that every byte keeps its position.
+function evidence.lower(s) return (s:gsub("[A-Z]+", string.lower)) end
+function evidence.upper(s) return (s:gsub("[a-z]+", string.upper)) end
+
 -- The passage as the text has it (spacing evened out), the number of bytes of
 -- text up to its end, and where it starts; nil when the text does not contain it. A passage
 -- found more than once counts as its last copy, so the spoiler guard never
--- shows it too early.
-function evidence.find(text, quote)
+-- shows it too early. any_case: capitals make no difference ("THE ROAD TO BANGOR").
+function evidence.find(text, quote, any_case)
+    local written = text
+    if any_case then text, quote = evidence.lower(text), evidence.lower(quote) end
     local pattern = pattern_of(quote)
     if pattern == "" then return nil end
     local s, e
@@ -65,7 +71,7 @@ function evidence.find(text, quote)
         from, to = text:find(pattern, from + 1)
     end
     if not s then return nil end
-    return (text:sub(s, e):gsub("\194\160", " "):gsub("[ \t-\r]+", " ")), e, s
+    return (written:sub(s, e):gsub("\194\160", " "):gsub("[ \t-\r]+", " ")), e, s
 end
 
 return evidence

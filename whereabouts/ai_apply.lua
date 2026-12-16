@@ -375,16 +375,62 @@ local function whole_name(rec, ctx)
     end
 end
 
+-- The name of rec as its passage writes it: the same, or in capitals as in a
+-- heading ("WILLISTON"), or less of it: Gemini gives "East Glacier Park" or
+-- "Browning, Montana" where the book has "East Glacier" and "Browning". nil when
+-- the passage has none of these. Never down to one word of a longer name, other
+-- than before a comma: "Bangor Street" is not Bangor.
+local function as_written(rec, quote, ctx)
+    local folded = ctx.fold(quote)
+    local function here(name)
+        if not has_word(folded, norm_of(name, ctx.fold)) then return nil end
+        local capitals = evidence.upper(name)
+        return not quote:find(name, 1, true) and quote:find(capitals, 1, true) and capitals or name
+    end
+    local name = rec.name
+    local found = here(name)
+    if found or rec.verdict ~= "accept" or rec.fictional then return found end
+    name = name:match("^(.-)%s*,") or name
+    found = name ~= "" and here(name)
+    while not found do
+        name = name:match("^(%S+%s.*%S)%s+%S+$")
+        if not name then return nil end
+        found = not name:find(" %l+$") and here(name) -- not "University of"
+    end
+    return found
+end
+
+-- Where part first names the place, when that is before byte stop: the end of the
+-- name there. A use that reads as a person does not count.
+local function first_use(part, name, stop, ctx, row, type)
+    for _, written in ipairs({ name, evidence.upper(name) }) do
+        for _, hit in ipairs(names_in.find(part.text, { written })) do
+            if hit.to >= stop then break end
+            if not people.doubt(part.text, hit.from, hit.to, ctx, row, type) then stop = hit.to break end
+        end
+    end
+    return part.off + stop
+end
+
 -- Checks one record against its part of the text. Returns an item to save,
 -- or nil and the reason when the text does not support it.
 local function check(rec, part, ctx)
     local norm = norm_of(rec.name, ctx.fold)
     if norm == "" or not rec.quote then return nil, "no_quote" end
     local quote, stop, start = evidence.find(part.text, rec.quote)
+    local exact = quote ~= nil
+    if not quote then quote, stop, start = evidence.find(part.text, rec.quote, true) end
     if not quote then return nil, "quote_not_in_text" end
-    local folded = ctx.fold(quote)
     -- The passage must hold the name, and say something about it.
-    if not has_word(folded, norm) then return nil, "name_not_in_quote" end
+    local name = as_written(rec, quote, ctx)
+    if not name then return nil, "name_not_in_quote" end
+    -- With other capitals, the name must still be one: "He was reading" is not Reading.
+    if not exact and not quote:find(name, 1, true) then return nil, "quote_not_in_text" end
+    if name ~= rec.name then
+        rec.modern_name = rec.modern_name or rec.name
+        rec.name, norm = name, norm_of(name, ctx.fold)
+    end
+    local folded = ctx.fold(quote)
     if not folded:find("%S+ %S+ %S+") then return nil, "quote_too_short" end
     local item = { norm = norm, text = rec.name, off = part.off + stop, quote = quote }
     if rec.verdict ~= "accept" then
@@ -416,6 +462,7 @@ local function check(rec, part, ctx)
     else
         place = place and same_again(place, norm, ctx) or place
         item.accepted, item.place, item.why = true, place, why
+        item.first = first_use(part, rec.name, stop, ctx, full, rec.type)
         if place and place.key then return item end
         if place and place.row then ctx.settled.add("g" .. place.row.id, place.row, norm)
         elseif place and place.ai.lat then ctx.settled.add(place.ai, place.ai, norm) end
@@ -516,7 +563,7 @@ local function save_chapter(D, ch, items, summary, ignored)
                 summary.removed = (summary.removed or 0) + 1
             elseif item.accepted and key then
                 bookdata.add_mention(D, { key = key, text = item.text, norm = norm, ch = ch, off = item.off,
-                    source = "ai", quote = item.quote, times = item.times })
+                    source = "ai", quote = item.quote, quote_off = item.quote_off, times = item.times })
                 summary.places = summary.places + 1
             elseif not listed[norm] and not choice and (item.accepted or not found[norm]) then
                 listed[norm] = true
@@ -738,6 +785,16 @@ function ai_apply.receive(D, reply, ctx)
     -- has it goes with the first of its passages.
     for _, to in pairs(by_ch) do
         if ctx.step then ctx.step() end
+        -- A place is known from where the text first names it, not only from the
+        -- passage Gemini chose. A name with two passages may be two places.
+        local passages = {}
+        for _, item in ipairs(to.items) do passages[item.norm] = (passages[item.norm] or 0) + 1 end
+        for _, item in ipairs(to.items) do
+            if item.accepted and item.first and item.first < item.off and passages[item.norm] == 1 then
+                item.off, item.quote_off = item.first, item.off
+            end
+            item.first = nil
+        end
         local first, names = {}, {}
         for _, item in ipairs(to.items) do
             local name = item.accepted and names_in.one_spaced(item.text)
