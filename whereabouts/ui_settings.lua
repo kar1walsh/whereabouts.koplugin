@@ -9,10 +9,7 @@ local _ = require("gettext")
 
 -- The final check is one request a book and decides what stays on the map: a
 -- stronger model does it. The chapters need a fast one.
-local MODELS = {
-    model = { setting = "gemini_model", default = "gemini-3.5-flash-lite", title = _("Model for Scanning") },
-    check = { setting = "gemini_check_model", default = "gemini-3.8-flash", title = _("Model for Checking and Maps") },
-}
+local MODELS = { model = "gemini-3.5-flash-lite", check = "gemini-3.8-flash" }
 
 return {
     install = function(Whereabouts)
@@ -25,16 +22,14 @@ return {
 
         -- what: "model" (the chapters, the default) or "check" (the final check).
         function Whereabouts:geminiModel(what)
-            local m = MODELS[what or "model"]
-            local model = self.settings:readSetting(m.setting)
-            return type(model) == "string" and model ~= "" and model or m.default
+            return MODELS[what or "model"]
         end
 
         function Whereabouts:checkModel() return self:geminiModel("check") end
 
         -- The sub_item_table of the Settings menu entry.
         function Whereabouts:settingsMenu()
-            return {
+            local items = {
                 {
                     text_func = function()
                         local key = self:geminiKey()
@@ -42,7 +37,7 @@ return {
                         return T(_("Gemini API Key: Set (…%1)"), key:sub(-4))
                     end,
                     keep_menu_open = true,
-                    callback = function(touchmenu) self:askGemini("key", touchmenu) end,
+                    callback = function(touchmenu) self:askGeminiKey(touchmenu) end,
                 },
                 {
                     text = _("Bold Place Names"),
@@ -89,45 +84,31 @@ return {
                         if view and view.widget then view.widget:update{ scale = self:mapScale() } end
                     end,
                 },
-                {
+            }
+            -- Only while there is a map to get: otherwise its version is under About.
+            if self.map_run or not self:mapVersion() or self:mapOutdated() then
+                table.insert(items, 1, {
                     text_func = function() return self:mapMenuText() end,
                     callback = function() self:mapMenuTap() end,
-                },
-                {
-                    text = _("Gemini Models"),
-                    sub_item_table = {
-                        {
-                            text_func = function() return T(_("Scanning: %1"), self:geminiModel()) end,
-                            keep_menu_open = true,
-                            callback = function(touchmenu) self:askGemini("model", touchmenu) end,
-                        },
-                        {
-                            text_func = function() return T(_("Checking and Maps: %1"), self:checkModel()) end,
-                            keep_menu_open = true,
-                            callback = function(touchmenu) self:askGemini("check", touchmenu) end,
-                        },
-                    },
-                },
-            }
+                })
+            end
+            return items
         end
 
-        -- what: "key", "model" or "check". The saved key is never put in the dialog.
-        function Whereabouts:askGemini(what, touchmenu)
-            local is_key = what == "key"
+        -- The saved key is never put in the dialog.
+        function Whereabouts:askGeminiKey(touchmenu)
             local dialog
             local function save(value)
                 UIManager:close(dialog)
-                self.settings:saveSetting(is_key and "gemini_key" or MODELS[what].setting, value)
+                self.settings:saveSetting("gemini_key", value)
                 self.settings:flush()
                 if touchmenu and touchmenu.updateItems then touchmenu:updateItems() end
             end
             dialog = InputDialog:new{
-                title = is_key and _("Gemini API Key") or MODELS[what].title,
-                description = is_key
-                    and _("Your own key from Google AI Studio. Kept on this device, sent only to Google.")
-                    or T(_("Leave empty for %1."), MODELS[what].default),
-                input = is_key and "" or self:geminiModel(what),
-                text_type = is_key and "password" or nil,
+                title = _("Gemini API Key"),
+                description = _("Your own key from Google AI Studio. Kept on this device, sent only to Google."),
+                input = "",
+                text_type = "password",
                 buttons = { {
                     {
                         text = _("Cancel"),
@@ -135,7 +116,7 @@ return {
                         callback = function() UIManager:close(dialog) end,
                     },
                     {
-                        text = is_key and _("Remove Key") or _("Default"),
+                        text = _("Remove Key"),
                         callback = function() save("") end,
                     },
                     {
@@ -143,18 +124,10 @@ return {
                         is_enter_default = true,
                         callback = function()
                             local text = (dialog:getInputText() or ""):gsub("%s+", "")
-                            if is_key then
-                                if text == "" then return end -- nothing typed: the saved key stays
-                                if #text < 20 or text:find("[^%w%-%._]") then
-                                    UIManager:show(InfoMessage:new{ text = _("That does not look like a Gemini API key. Nothing was saved.") })
-                                    return
-                                end
-                            else
-                                text = text:gsub("^models/", "")
-                                if text:find("[^%w%-%._]") then
-                                    UIManager:show(InfoMessage:new{ text = _("That does not look like a model name. Nothing was saved.") })
-                                    return
-                                end
+                            if text == "" then return end -- nothing typed: the saved key stays
+                            if #text < 20 or text:find("[^%w%-%._]") then
+                                UIManager:show(InfoMessage:new{ text = _("That does not look like a Gemini API key. Nothing was saved.") })
+                                return
                             end
                             save(text)
                         end,

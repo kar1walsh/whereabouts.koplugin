@@ -530,9 +530,23 @@ end
 -- the scan learned (people, the book's countries) and the automatic picks,
 -- so a new scan decides afresh. Hand edits and the chapter lengths stay.
 function bookdata.clear_scanned(D)
+    local keys = {}
+    for _, m in ipairs(D.mentions) do if m.source == "scan" then keys[m.key] = true end end
     drop_scan_mentions(D)
     D.scan = { done = {}, chapters = nil, lengths = D.scan.lengths }
     D.auto_resolved = {}
+    prune(D, keys)
+end
+
+-- The same for one chapter, before it is scanned offline again.
+function bookdata.clear_scanned_chapter(D, ch)
+    local keep, keys = {}, {}
+    for _, m in ipairs(D.mentions) do
+        if m.source == "scan" and m.ch == ch then keys[m.key] = true else keep[#keep + 1] = m end
+    end
+    D.mentions = keep
+    D.scan.done[ch] = nil
+    prune(D, keys)
 end
 
 -- Starts the scan record for a book of n_chapters. Results from a different

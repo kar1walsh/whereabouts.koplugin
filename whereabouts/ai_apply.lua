@@ -18,6 +18,9 @@ local NEAR = { country = 2000, region = 600, town = 50 }
 local NEAR_OTHER = 300
 -- A picked place this many times further off contradicts the position given.
 local CONTRADICTS = 4
+-- One spot on the map, unlike a mountain range: a listed one further off than
+-- NEAR_OTHER is a namesake ("Duck Lake" is also a lake 660 km away).
+local ONE_SPOT = { lake = true, pass = true, historic = true, mission = true, fort = true }
 -- Rivers are stored as one point, often the mouth: a point on the same river
 -- may be this far (km) from it.
 local RIVER_LENGTH = 2000
@@ -132,6 +135,8 @@ local function picked(rec, norm, ctx)
     fits = fits and fits_type(row, rec)
     if rec.lat then
         local km = distance(row, rec)
+        -- The list lacks the right one: Gemini's own position stands.
+        if fits and ONE_SPOT[row.kind] and km > near_limit(row) then return nil end
         fits = fits and km <= (row.kind == "river" and RIVER_LENGTH or CONTRADICTS * near_limit(row))
             and not wrong_side(row, rec)
         -- Some way off, and another place offered for the name is nearer.
@@ -412,6 +417,20 @@ local function first_use(part, name, stop, ctx, row, type)
     return part.off + stop
 end
 
+-- Where part first names rec's accepted place, other than as a person: the
+-- passage there, and where the name starts and the passage ends. nil when nowhere.
+local function named_at(rec, part, ctx)
+    if rec.verdict ~= "accept" or rec.fictional then return nil end
+    for _, name in ipairs({ rec.name, rec.name:match("^(.-)%s*,") }) do
+        for _, hit in ipairs(name ~= "" and names_in.find(part.text, { name, evidence.upper(name) }) or {}) do
+            if not people.doubt(part.text, hit.from, hit.to, ctx, nil, rec.type) then
+                local quote, stop = ctx.passage(part.text, hit.from, hit.to)
+                return quote, hit.from, stop
+            end
+        end
+    end
+end
+
 -- Checks one record against its part of the text. Returns an item to save,
 -- or nil and the reason when the text does not support it.
 local function check(rec, part, ctx)
@@ -423,7 +442,14 @@ local function check(rec, part, ctx)
     if not quote then return nil, "quote_not_in_text" end
     -- The passage must hold the name, and say something about it.
     local name = as_written(rec, quote, ctx)
-    if not name then return nil, "name_not_in_quote" end
+    if not name then
+        -- The passage is about the place without naming it, as under a heading
+        -- that does ("WILLISTON, NORTH DAKOTA"): the passage that names it instead.
+        quote, start, stop = named_at(rec, part, ctx)
+        if not quote then return nil, "name_not_in_quote" end
+        exact, name = true, as_written(rec, quote, ctx)
+        if not name then return nil, "name_not_in_quote" end
+    end
     -- With other capitals, the name must still be one: "He was reading" is not Reading.
     if not exact and not quote:find(name, 1, true) then return nil, "quote_not_in_text" end
     if name ~= rec.name then

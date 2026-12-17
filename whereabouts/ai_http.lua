@@ -97,11 +97,22 @@ local function decode_json(text)
     return nil
 end
 
--- The first sentence of what Google says, without web addresses.
-local function brief(message)
-    message = trim(type(message) == "string" and message or ""):match("^[^\r\n]*")
-    message = message:match("^(.-[%.!%?])%s") or message
-    return message:find("://", 1, true) and "" or message
+-- Google's own words for an error, as it wrote them, or nil when it gave none.
+-- Taken out: an API key, and anything long it quotes, which may be the book's text.
+M.MAX_MESSAGE = 500
+local function google_says(data, key)
+    local err = data and type(data.error) == "table" and data.error or nil
+    local text = trim(err and type(err.message) == "string" and err.message or "")
+    if text == "" then return nil end
+    if type(key) == "string" and trim(key) ~= "" then text = text:gsub(trim(key):gsub("%p", "%%%0"), "(key)") end
+    text = text:gsub("AIza[%w_%-]+", "(key)"):gsub("(api_key:)[^%s'\"]+", "%1(key)")
+    text = text:gsub('"([^"]*)"', function(quoted) return #quoted > 80 and '"..."' or nil end)
+    text = text:gsub("[ \t\r]+", " "):gsub(" ?\n[ \n]*", "\n")
+    if #text > M.MAX_MESSAGE then
+        -- At a space, so never inside a character.
+        text = (text:sub(1, M.MAX_MESSAGE):match("^(.*)%s") or text:sub(1, M.MAX_MESSAGE):gsub("[\192-\255]?[\128-\191]*$", "")) .. " ..."
+    end
+    return text, err.status
 end
 
 -- What a failure without curl is called in curl's exit codes.
@@ -122,23 +133,34 @@ local function connection_error(exit_code, stderr_text, sent)
     return text, "exit code " .. tostring(exit_code) .. " " .. stderr_text
 end
 
--- What went wrong, in plain words. Google's own go to the log (see detail).
-local function api_error_text(body, code)
-    local data = decode_json(body)
-    local message = brief(data and type(data.error) == "table" and data.error.message)
-    local text
-    if code == 429 then
-        return "This key has reached Google's limit for now. Wait a few minutes, or until tomorrow if it is the daily limit."
-    elseif code == 401 or code == 403 then
-        text = "Google did not accept this Gemini API key (HTTP " .. code .. ")."
-    elseif code == 404 then
-        text = "Google does not know this Gemini model (HTTP 404). Check it under Settings \226\134\146 Gemini."
-    elseif code and code >= 500 and code <= 599 then
-        return "Google's service has a problem (HTTP " .. code .. "). Try again later."
-    else
-        text = "Google refused the request (HTTP " .. tostring(code or "unknown") .. ")."
+-- A failed request: Google's own message when it gave one (google = true), with
+-- where to put it right, else a short one of ours. detail goes to the log.
+local function api_error(body, code, key)
+    local said, status = google_says(decode_json(body), key)
+    local out = { ok = false, http_status = code, google = said ~= nil or nil }
+    if said then
+        out.detail = "HTTP " .. tostring(code) .. " " .. tostring(status or "") .. ": " .. said
+        if code == 401 or code == 403 or (code == 400 and said:lower():find("api key", 1, true)) then
+            said = said .. "\n\nThe key is under Settings \226\134\146 Gemini API Key."
+        elseif code == 404 then
+            said = said .. "\n\nLook for a newer version of Whereabouts."
+        end
+        out.error = said
+        return out
     end
-    return trim(text .. " " .. message)
+    out.detail = "HTTP " .. tostring(code) .. ", no message, " .. #(body or "") .. " bytes"
+    if code == 429 then
+        out.error = "This key has reached Google's limit for now. Wait a few minutes, or until tomorrow if it is the daily limit."
+    elseif code == 401 or code == 403 then
+        out.error = "Google did not accept this Gemini API key (HTTP " .. code .. ")."
+    elseif code == 404 then
+        out.error = "Google does not know this Gemini model (HTTP 404). Look for a newer version of Whereabouts."
+    elseif code and code >= 500 and code <= 599 then
+        out.error = "Google's service has a problem (HTTP " .. code .. "). Try again later."
+    else
+        out.error = "Google refused the request (HTTP " .. tostring(code or "unknown") .. ")."
+    end
+    return out
 end
 
 -- Visible text of a GenerateContent reply: skips thought parts, keeps part order.
@@ -166,12 +188,14 @@ local function extract_text(response)
 end
 
 local function text_result(response)
-    local text, finish_reason = extract_text(response)
+    local text, finish_reason, finish_message = extract_text(response)
     if text == "" then
         local block = type(response.promptFeedback) == "table" and response.promptFeedback.blockReason
         local reason = block or finish_reason
         if reason and reason ~= "STOP" and reason ~= "MAX_TOKENS" then
             -- refused: the same text would be refused again.
+            local said = google_says({ error = { message = finish_message } })
+            if said then return { ok = false, refused = true, google = true, detail = tostring(reason), error = said } end
             return { ok = false, refused = true, detail = tostring(reason), error = "Gemini refused to read this part of the book." }
         end
         return { ok = false, detail = tostring(reason), error = "Gemini's answer was empty." }
@@ -180,28 +204,27 @@ local function text_result(response)
 end
 
 -- The same for a key check, which has no text to report on.
-local function check_result(code, body, exit_code, stderr_text)
+local function check_result(code, body, exit_code, stderr_text, key)
     local data = decode_json(body)
     if code == 200 and data then return { ok = true } end
     if not code then
         local text, detail = connection_error(exit_code, stderr_text, false)
         return { ok = false, error = text, detail = detail }
     end
-    local text
+    local out = api_error(body, code, key)
+    if out.google then return out end
     if code == 200 then
-        text = UNREADABLE .. " Check whether the Wi-Fi asks you to sign in." .. NO_TEXT_SENT
+        out.error = UNREADABLE .. " Check whether the Wi-Fi asks you to sign in." .. NO_TEXT_SENT
     elseif code == 400 or code == 401 or code == 403 then
-        text = "Google didn't accept the API key. Enter it again in Settings \226\134\146 Gemini."
-    else
-        text = api_error_text(body, code)
+        out.error = "Google didn't accept the API key. Enter it again in Settings \226\134\146 Gemini API Key."
     end
-    return { ok = false, error = text, detail = body:sub(1, 500), http_status = code }
+    return out
 end
 
 -- Turns what came back into the poll result. code: the HTTP status, or nil.
 local function read_result(job, code, body, exit_code, stderr_text)
 
-    if job.check then return check_result(code, body, exit_code, stderr_text) end
+    if job.check then return check_result(code, body, exit_code, stderr_text, job.key) end
     if not code then
         -- The connection ended before an HTTP status. A readable body is kept as partial.
         local parsed = decode_json(body)
@@ -216,11 +239,13 @@ local function read_result(job, code, body, exit_code, stderr_text)
         return { ok = false, error = text, detail = detail }
     end
     if code ~= 200 then
-        return { ok = false, error = api_error_text(body, code), detail = body:sub(1, 500), http_status = code }
+        return api_error(body, code, job.key)
     end
     local response = decode_json(body)
     if not response or response.error then
-        return { ok = false, http_status = 200, error = UNREADABLE, detail = body:sub(1, 500) }
+        local out = api_error(body, 200, job.key)
+        if not out.google then out.error = UNREADABLE end
+        return out
     end
     return text_result(response)
 end
@@ -282,7 +307,7 @@ function M.new(opts)
             headers = headers, body = body, seconds = seconds, connect_seconds = 20 })
         if not ok then return nil, "Could not start the Gemini request. Nothing was sent. " .. tostring(req) end
         logger.dbg("Whereabouts: Gemini request started without curl")
-        return { net = req, check = prompt == nil, seconds = seconds, poll_seconds = M.NET_POLL }
+        return { net = req, key = api_key, check = prompt == nil, seconds = seconds, poll_seconds = M.NET_POLL }
     end
 
     -- Sends prompt, or with none only asks whether the key and the model work.
@@ -300,7 +325,7 @@ function M.new(opts)
         -- (Without curl, nothing is written: see launch_net.)
         os.execute("mkdir -p " .. shell_quote(base) .. " && mkdir -m 700 " .. shell_quote(folder))
 
-        local job = { folder = folder, check = prompt == nil,
+        local job = { folder = folder, key = api_key, check = prompt == nil, -- key: to take it out of messages
             seconds = not prompt and CHECK_SECONDS or thinking and THINKING_SECONDS or SECONDS }
         for _, name in ipairs({ "cfg", "body", "resp", "status", "err", "pid", "done", "stop" }) do
             job[name] = folder .. "/" .. name

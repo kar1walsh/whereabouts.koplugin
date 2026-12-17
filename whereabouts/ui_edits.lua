@@ -119,6 +119,7 @@ return {
             elseif place.ai or place.approximate then
                 note = _("Approximate location")
             end
+            if pin.offline then note = join(" · ", _("Offline match, not checked by Gemini"), note) end
             return table.concat(where, ", "), note
         end
 

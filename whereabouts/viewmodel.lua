@@ -55,7 +55,8 @@ function viewmodel.pins(D, mentions)
         if place then
             local pin = by_key[m.key]
             if not pin then
-                pin = { place = place, count = 0, label = label_of(m.text, place) }
+                -- offline: nothing but the offline scan says so.
+                pin = { place = place, count = 0, label = label_of(m.text, place), offline = true }
                 by_key[m.key] = pin
                 pins[#pins + 1] = pin
             end
@@ -67,6 +68,7 @@ function viewmodel.pins(D, mentions)
                 pin.count = pin.count + math.max(1, tonumber(m.times) or 1)
             end
             pin.last = m
+            pin.offline = pin.offline and m.source == "scan" or nil
             -- Where the place first comes up in the book, for the story order.
             local first = pin.first
             if tonumber(m.ch) and (not first or m.ch < first.ch or m.ch == first.ch and (m.off or 0) < (first.off or 0)) then
@@ -114,9 +116,13 @@ end
 
 -- The mentions the reader may see on the map, in text order: what Gemini
 -- confirmed and the names the reader chose. which = "offline": everything but
--- Gemini's results instead (what an offline scan counts).
+-- Gemini's results instead (what an offline scan counts). With at.offline also the
+-- matches of Scan Book Offline, where Gemini has not scanned the chapter and the
+-- reader has not decided about the name: for showing, never as evidence.
 function viewmodel.visible(D, at, which)
     local out, refused = {}, D.ai and D.ai.not_places -- what the final check took out
+    local offline = at.offline and D.scan.offline and not bookdata.list_changed(D, "offline", at.chapters)
+    local by_ai = not bookdata.list_changed(D, "ai", at.chapters) and D.ai and D.ai.done or {}
     for _, m in ipairs(bookdata.visible(D, at.pos, at.guard)) do
         local ai = bookdata.layer(m) == "ai"
         local chosen = m.norm ~= nil and bookdata.choice(D, m.norm) == m.key
@@ -125,7 +131,10 @@ function viewmodel.visible(D, at, which)
             or refused and refused[ai_check.id(m.key, m.norm)]) then ai = false end
         local wanted
         if which == "offline" then wanted = bookdata.layer(m) ~= "ai"
-        else wanted = ai or chosen end
+        else
+            wanted = ai or chosen or (offline and m.source == "scan" and not by_ai[m.ch]
+                and not bookdata.is_removed(D, m.norm) and bookdata.choice(D, m.norm) == nil)
+        end
         if wanted and trusted(D, m, at) then out[#out + 1] = m end
     end
     return out

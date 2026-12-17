@@ -66,6 +66,29 @@ return {
             return T(_("Download World Map (%1 MB)"), size)
         end
 
+        function Whereabouts:mapOutdated()
+            local here = self:mapVersion()
+            return here ~= nil and map_download.older(here, self:mapDownload().map.version)
+        end
+
+        function Whereabouts:mapAboutText(version)
+            if map_download.older(version, self:mapDownload().map.version) then
+                return T(_("World Map %1 (a newer one is under Settings)"), version)
+            end
+            return T(_("World Map %1 (Up to Date)"), version)
+        end
+
+        -- A newer map than the one here: asks once for each version. True when it asked.
+        function Whereabouts:offerMapUpdate()
+            local version = self:mapDownload().map.version
+            if self.map_run or not self:mapOutdated()
+                or self.settings:readSetting("map_update_offered") == version then return false end
+            self.settings:saveSetting("map_update_offered", version)
+            self.settings:flush()
+            self:mapMenuTap()
+            return true
+        end
+
         -- why (optional): what to say first.
         function Whereabouts:mapMenuTap(why)
             local run, files = self.map_run, self:mapDownload()

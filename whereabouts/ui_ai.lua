@@ -40,7 +40,7 @@ local POLL = 1 -- seconds between looks at a running request
 local GRACE = 60
 -- Only when Google says that it is busy (HTTP 503): how often the same request is
 -- sent again, and the seconds before each time.
-local BUSY_TRIES, BUSY_WAIT = 3, 60
+local BUSY_TRIES, BUSY_WAIT = 3, { 15, 30, 60 }
 -- Pages that show how much text a page of this book holds.
 local ENOUGH_PAGES = 8
 
@@ -83,14 +83,15 @@ return {
         end
 
         -- The chapters a scan of this scope would send, and whether they are
-        -- being scanned again. None: only the final check is left to do.
+        -- being scanned again. None: only the final check or the maps are left to do.
         function Whereabouts:aiTodo(D, scope, n, ch)
             if scope == "chapter" then return { ch }, false end
             local A, todo = D.ai or {}, {}
             for i = 1, n do
                 if not (A.done or {})[i] or (A.redo or {})[i] then todo[#todo + 1] = i end
             end
-            if todo[1] or self:aiUnchecked(D) then return todo, false end
+            local _all, unread = self:mapsToPin(D)
+            if todo[1] or self:aiUnchecked(D) or (unread[1] and next(D.places)) then return todo, false end
             for i = 1, n do todo[i] = i end
             return todo, true
         end
@@ -169,11 +170,12 @@ return {
             return ai_chunks.estimate({ chapters = todo, lengths = lengths, pages = pages })
         end
 
-        function Whereabouts:aiScan(scope)
-            if self.ai then
-                info(_("A scan is already running. You can stop it from the Whereabouts menu."))
-                return
-            end
+        -- Only one scan runs at a time: shows how far it is.
+        function Whereabouts:scanRunning() self:showProgress() end
+
+        -- wanted: the chapter, when it is not the current one.
+        function Whereabouts:aiScan(scope, wanted)
+            if self.ai then return self:scanRunning() end
             local C = self:chapters()
             if not C:supported() then
                 info(_("Only EPUB books can be scanned. Show on Map still works."))
@@ -203,14 +205,16 @@ return {
                             self.book_dirty = true
                             self:saveBook()
                             self:refreshView()
-                            UIManager:nextTick(function() self:guarded("aiScan", scope) end)
+                            UIManager:nextTick(function() self:guarded("aiScan", scope, wanted) end)
                         end,
                     })
                     return
                 end
             end
             local ch
-            if scope == "chapter" then
+            if scope == "chapter" and wanted then
+                ch = wanted
+            elseif scope == "chapter" then
                 local pos, known = self:currentPos()
                 if not known then
                     info(_("Whereabouts could not find the current chapter."))
@@ -219,12 +223,20 @@ return {
                 ch = pos.ch
             end
             local todo, again = self:aiTodo(D, scope, n, ch)
+            local maps, unpinned = self:mapsToPin(D)
             if not todo[1] then
+                local unchecked = self:aiUnchecked(D)
+                local left = unchecked and unpinned[1] and _("Gemini still has to check the places found and pin them on the book's maps.")
+                    or unchecked and _("Gemini still has to check the places found.")
+                    or _("Gemini still has to pin the places found on the book's maps.")
+                local sends = (unchecked and 1 or 0) + #unpinned
                 UIManager:show(ConfirmBox:new{
-                    text = _("Check the places found so far?\n\n1 request."),
-                    ok_text = _("Check"),
+                    text = _("Finish the scan?") .. "\n\n" .. left .. "\n\n" .. T(N_("1 request.", "%1 requests.", sends), sends),
+                    ok_text = _("Finish"),
                     ok_callback = function()
-                        UIManager:nextTick(function() self:guarded("aiStart", scope, todo, false, 0) end)
+                        UIManager:nextTick(function()
+                            if unchecked then self:guarded("aiStart", scope, todo, false, 0) else self:guarded("readMapLabels") end
+                        end)
                     end,
                 })
                 return
@@ -242,7 +254,8 @@ return {
                 lines[1] = _("Scan the whole book?")
             end
             local high = math.max(1, est.high)
-            local low, top = math.max(1, est.low) + last, high + last
+            -- Every map is read again when there are new places.
+            local low, top = math.max(1, est.low) + last + #unpinned, high + last + #maps
             local range = low < top and T(_("%1 to %2 requests"), low, top)
                 or (top == 1 and _("1 request") or T(_("%1 requests"), top))
             lines[2] = T(_("About %1."), range)
@@ -278,12 +291,16 @@ return {
             if scope == "book" then A.checked = nil end
             if again then
                 for _i, ch in ipairs(todo) do A.redo[ch] = true end
+                for _i, m in ipairs(bookdata.maps(D)) do m.read = false end
             end
             self.book_dirty = true
             local run = { D = D, scope = scope, todo = todo, next = 1, max = max, sent = 0,
-                parts = {}, size = 0, queue = {}, client = self:geminiClient() }
+                parts = {}, size = 0, queue = {}, client = self:geminiClient(), had = {} }
+            for _k, p in pairs(D.places) do run.had[p] = true end
             self.ai = run
+            self:scanPhase(run, "key")
             self:aiLater(run, 0.1, "aiCheckKey")
+            self:showProgress()
         end
 
         -- Replaced by the specs.
@@ -333,6 +350,7 @@ return {
 
         function Whereabouts:aiCheckKey(run)
             run.again = function() self:aiCheckKey(run) end
+            self:scanPhase(run, "key")
             local job, err = run.client:check(self:geminiKey(), self:geminiModel())
             if not job then return self:aiStop(run, err, true) end
             self:aiAwait(run, job, "aiFill")
@@ -355,6 +373,7 @@ return {
         -- Adds chapters to the request until the next one does not fit (it
         -- then waits in run.held), one chapter per turn.
         function Whereabouts:aiFill(run)
+            if run.phase ~= "reading" then self:scanPhase(run, "reading") end
             if run.queue[1] then return self:aiFind(run, { table.remove(run.queue, 1) }) end
             local held = run.held
             if not held then
@@ -428,6 +447,7 @@ return {
                 return self:aiApply(run, parts, {}, { book = {}, records = {} })
             end
             if run.sent >= run.max then return self:aiAskMore(run, parts) end
+            self:scanPhase(run, "reading", with_text)
             local D = run.D
             self:aiSlices(run, function(step)
                 local results = {}
@@ -493,6 +513,7 @@ return {
 
         function Whereabouts:aiSend(run, parts, ready)
             run.again = function() self:aiSend(run, parts, ready) end
+            self:scanPhase(run, "asking")
             local job, err = run.client:start(self:geminiKey(), self:geminiModel(), ready.prompt)
             if not job then return self:aiStop(run, err, true) end
             run.sent = run.sent + 1
@@ -518,32 +539,41 @@ return {
             run.job = nil
             if not result.ok then
                 logger.warn("Whereabouts: request failed:", (self:withoutKey(result.detail or result.error):gsub("[%z\1-\31\127-\255]", " ")))
-                if result.http_status == 503 then return self:aiBusy(run, method) end
+                if result.http_status == 503 then return self:aiBusy(run, method, result) end
             end
             rest(run)
             if not result.ok then
                 if not (result.refused and method == "aiReply" and run.scope == "book") then
-                    return self:aiStop(run, result.error, true)
+                    return self:aiStop(run, result.error, true, result.google)
                 end
             end
-            run.busy, run.waiting = nil, nil
+            run.busy = nil
             self[method](self, run, result, ...)
         end
 
         -- Google is busy: waits, still awake, and sends the same request again.
-        function Whereabouts:aiBusy(run, method)
+        -- The reader sees Google's own message and which try comes next.
+        function Whereabouts:aiBusy(run, method, result)
             if method ~= "aiFill" then run.sent = run.sent - 1 end -- nothing came of it
             run.busy = (run.busy or 0) + 1
             if run.busy > BUSY_TRIES then
                 rest(run)
-                return self:aiStop(run, T(_("Google is busy, even after %1 more tries."), BUSY_TRIES), true)
+                return self:aiStop(run, result.error .. "\n\n" .. T(_("Tried %1 more times."), BUSY_TRIES), true, true)
             end
-            run.waiting = true
-            self:aiLater(run, BUSY_WAIT, "aiAgain")
+            self:scanPhase(run, "busy")
+            local wait = BUSY_WAIT[run.busy]
+            run.said, run.retry_at = result.error, os.time() + wait
+            -- The progress screen says it, when that is open.
+            if self.progress then
+                self:showProgress()
+            else
+                UIManager:show(InfoMessage:new{ timeout = 8, text = self:withoutKey(result.error) .. "\n\n"
+                    .. T(_("Trying again in %1 seconds (%2 of %3)."), wait, run.busy, BUSY_TRIES) })
+            end
+            self:aiLater(run, wait, "aiAgain")
         end
 
         function Whereabouts:aiAgain(run)
-            run.waiting = nil
             rest(run)
             run.again()
         end
@@ -553,6 +583,7 @@ return {
                 -- Asking again would not help, and the rest of the book need not wait.
                 run.queue = {} -- the other parts of a long chapter
                 run.unanswered = (run.unanswered or 0) + #parts
+                run.refusal = result.google and result.error or run.refusal
                 return self:aiLater(run, PAUSE, "aiFill")
             end
             local chapters = {}
@@ -591,6 +622,7 @@ return {
         end
 
         function Whereabouts:aiApply(run, parts, options, reply, candidates)
+            self:scanPhase(run, "saving")
             self:aiSlices(run, function(step)
                 local ignored = {}
                 for _i, norm in ipairs(self.settings:readSetting("ignore_added") or {}) do ignored[norm] = true end
@@ -607,6 +639,13 @@ return {
                 end
                 run.unused = (run.unused or 0) + summary.unsupported
                 run.unanswered = (run.unanswered or 0) + (summary.unanswered or 0)
+                -- A new place: it is not pinned on any of the book's maps yet.
+                for _k, p in pairs(run.D.places) do
+                    if not run.had[p] then
+                        for _i, m in ipairs(bookdata.maps(run.D)) do m.read = false end
+                        break
+                    end
+                end
                 self.book_dirty = true
                 self:saveBook()
                 if self.view and self.view.kind == "book" then self:refreshView() end
@@ -618,6 +657,7 @@ return {
         -- The final check: see ai_check. The places are saved already, so when it
         -- fails nothing is lost and the reader can ask for it again.
         function Whereabouts:aiCheckPlaces(run)
+            self:scanPhase(run, "checking")
             run.again = function() self:aiCheckPlaces(run) end
             local items = ai_check.items(run.D)
             if not items[1] then return self:aiFinished(run) end
@@ -654,34 +694,60 @@ return {
 
         -- Ends the scan: cancels its request, keeps finished chapters. text:
         -- what to tell the reader (nil: nothing). resume: also say how to carry on.
-        function Whereabouts:aiStop(run, text, resume)
+        -- google: text is Google's own, left as it is and set apart from ours.
+        function Whereabouts:aiStop(run, text, resume, google)
             if not run or self.ai ~= run then return end
             self.ai = nil
+            self:closeProgress()
             if run.job then pcall(run.client.cancel, run.client, run.job) end
             rest(run)
             self:saveBook()
             if not text then return end
             text = self:withoutKey(text)
             -- A connection error ends with the connection's own words, without a full stop.
-            if not text:find("[%.%?!]%s*$") then text = text .. "." end
-            if resume and run.scope == "labels" then
-                text = text .. " " .. _("Choose Pin Places on the Maps to try again.")
-            elseif resume and run.checking then
-                text = text .. " " .. _("The places found are kept. Choose Check Places Found to check them.")
-            elseif resume and run.scope == "book" then
-                local n = self:chapters():count()
-                text = text .. " " .. T(_("%1 of %2 chapters done. Choose Scan Book for Places to carry on."),
-                    bookdata.ai_done(run.D, n), n)
-            elseif resume then
-                text = text .. " " .. _("Choose Scan This Chapter to try again.")
+            if not google and not text:find("[%.%?!]%s*$") then text = text .. "." end
+            if not resume then return info(text) end
+            if run.by_reader then return info(self:notComplete(run, text)) end
+            self:chooseNext(self:notComplete(run) .. "\n\n" .. text .. self:leftToDo(run),
+                { { { _("Close") }, { _("Scan Again"), self:scanAgain(run) } } })
+        end
+
+        -- The first line when a scan ended too early: how much of it is done.
+        -- stopped: the reader ended it, in these words.
+        function Whereabouts:notComplete(run, stopped)
+            local n, percent = self:chapters():count(), 0
+            if run.scope == "offline" then percent = self:offlinePercent(run.D, n) else percent = self:scanPercent(run.D, n) end
+            if run.scope == "chapter" or run.only or (run.scope == "labels" and percent == 0) then
+                return stopped or _("Scan not complete.")
             end
-            info(text)
+            if stopped then return stopped .. " " .. T(_("%1% done."), percent) end
+            return T(_("Scan not complete: %1% done."), percent)
+        end
+
+        function Whereabouts:leftToDo(run)
+            if run.scope == "labels" then return "\n\n" .. _("The places found are not pinned on the book's maps yet.") end
+            if run.checking then return "\n\n" .. _("Gemini has not checked the places found yet.") end
+            return ""
+        end
+
+        -- Carries on where run ended.
+        function Whereabouts:scanAgain(run)
+            return function()
+                if run.scope == "labels" then 
+                    if run.retry then return run.retry() end
+                    return self:guarded("readMapLabels")
+                end
+                if run.scope == "offline" then return self:guarded("offlineScan", run.only ~= nil) end
+                self:guarded("aiScan", run.scope, run.scope == "chapter" and run.todo[1] or nil)
+            end
         end
 
         function Whereabouts:aiFinished(run)
             -- Finding the reading position would clear a selection too.
             if self:selectingText() then return self:aiLater(run, 1, "aiFinished") end
+            local watched = self.progress ~= nil
             self.ai = nil
+            self:closeProgress()
             self:saveBook()
             -- Every place found, also those the spoiler guard still hides.
             local at = self:at()
@@ -690,58 +756,29 @@ return {
                 if run.scope == "book" or m.ch == run.todo[1] then mentions[#mentions + 1] = m end
             end
             local n = #viewmodel.pins(run.D, mentions)
-            local text = T(N_("Scan finished: 1 place.", "Scan finished: %1 places.", n), n)
-            if at.guard and n > 0 then text = text .. " " .. _("They appear on the map as you read.") end
             local missed = (run.unanswered or 0) + (run.unread or 0)
-            if missed > 0 then
-                text = text .. "\n\n" .. (run.scope == "book"
-                    and T(N_("1 chapter could not be scanned. Choose Scan Book for Places to try it again.",
-                        "%1 chapters could not be scanned. Choose Scan Book for Places to try them again.", missed), missed)
-                    or _("No answer for this chapter. Choose Scan This Chapter to try again."))
+            -- Said at the very end: pinning the places adds to what is done.
+            local function report()
+                if missed == 0 then
+                    local text = T(N_("Scan finished: 1 place.", "Scan finished: %1 places.", n), n)
+                    return at.guard and n > 0 and text .. " " .. _("They appear on the map as you read.") or text
+                end
+                local text = self:notComplete(run) .. "\n\n" .. (run.scope == "book"
+                    and T(N_("1 chapter could not be scanned.", "%1 chapters could not be scanned.", missed), missed)
+                    or _("Gemini gave no answer for this chapter."))
+                if n > 0 then text = text .. " " .. T(N_("1 place found so far.", "%1 places found so far.", n), n) end
+                return run.refusal and text .. "\n\n" .. self:withoutKey(run.refusal) or text
             end
             self:refreshView()
-            -- The book's own map: offered once for a fictional world; its labels
-            -- are read only if the reader says so. One box says it all, so no
-            -- message is left lying over the map's picture.
-            if run.scope == "book" then
-                -- New places: every map is read again when the reader agrees.
-                for _i, m in ipairs(require("whereabouts/bookdata").maps(run.D)) do m.read = false end
-                if self:offerBookMap(run.D, text) then return end
-                if require("whereabouts/bookmap").active(run.D) then return self:askReadLabels(text) end
+            local again = missed > 0 and self:scanAgain(run) or nil
+            -- The last step: the places go on the book's own maps. A fictional
+            -- world without one: its map is offered, once.
+            if self:pinPlaces(report, again) then
+                if watched then self:showProgress() end
+                return
             end
-            info(text)
-        end
-
-        -- Menu ----------------------------------------------------------------
-
-        function Whereabouts:aiMenuText(scope)
-            local run = self.ai
-            local plain = scope == "book" and _("Scan Book for Places") or _("Scan This Chapter")
-            if run and run.scope == scope then
-                if scope == "chapter" then return _("Scanning This Chapter, Tap to Stop") end
-                if run.waiting then return _("Google Is Busy, Trying Again Soon, Tap to Stop") end
-                if run.checking then return _("Checking Places, Tap to Stop") end
-                return T(_("Scanning: %1 of %2 Chapters, Tap to Stop"),
-                    bookdata.ai_done(run.D, run.D.ai.chapters), run.D.ai.chapters)
-            end
-            if scope == "chapter" then return plain end
-            local ok, done, n = pcall(function()
-                local C = self:chapters()
-                if not C:supported() then return 0, 1 end
-                return bookdata.ai_done(self:getBook(), C:count()), C:count()
-            end)
-            if not ok or done == 0 then return plain end
-            if done >= n then return self:aiUnchecked(self:getBook()) and _("Check Places Found") or _("Scan Again") end
-            return T(_("Scan Book for Places (%1 of %2 Done)"), done, n)
-        end
-
-        function Whereabouts:aiMenuTap(scope)
-            local run = self.ai
-            if run and run.scope == scope then
-                self:aiStop(run, _("Scan stopped."), true)
-            else
-                self:guarded("aiScan", scope)
-            end
+            if run.scope == "book" and not again and self:offerBookMap(run.D, report()) then return end
+            self:scanDone(report(), again)
         end
     end,
 }

@@ -124,6 +124,9 @@ function ai_prompt.candidates(results, removed, ctx)
     return list, options
 end
 
+-- Their one point on the map says little about where they are.
+local LARGE = { country = true, region = true, river = true, mountain = true }
+
 local function option_text(row)
     local parts = { row.name }
     if row.admin1 and row.admin1 ~= "" then parts[#parts + 1] = row.admin1 end
@@ -133,6 +136,9 @@ local function option_text(row)
     local what = row.kind or "place"
     if (row.population or 0) > 0 then
         what = what .. ", pop " .. string.format("%d", row.population)
+    elseif row.lat and row.lon and not LARGE[row.kind] then
+        -- Lakes and hamlets have namesakes in the same state: only the position tells them apart.
+        what = what .. string.format(", %.1f, %.1f", row.lat, row.lon)
     end
     return "g" .. row.id .. " " .. table.concat(parts, ", ") .. " (" .. what .. ")"
 end

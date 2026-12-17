@@ -270,7 +270,7 @@ return {
             end
             if not pic then
                 -- Maps added on the way: offer to read their names straight away.
-                if pics.added then return self:askReadLabels(_("No more pictures in this book.")) end
+                if pics.added then return self:mapsAdded(_("No more pictures in this book.")) end
                 info(_("No more pictures in this book."))
                 return
             end
@@ -313,7 +313,7 @@ return {
                         end } },
                         { { text = _("Done"), callback = function()
                             UIManager:close(dialog)
-                            if pics.added then self:guarded("askReadLabels") end
+                            if pics.added then self:guarded("mapsAdded") end
                         end } },
                     },
                 }
@@ -445,54 +445,44 @@ return {
 
         -- Reading the names on the map ----------------------------------------
 
-        -- The maps Read Map Labels would send: those not read since the last
-        -- Scan Book, or all of them when every one has been read.
-        local function readable(D)
-            local unread, all = {}, {}
+        -- The ids of the book's maps Gemini can read, and of those on which the
+        -- places found are not pinned yet.
+        function Whereabouts:mapsToPin(D)
+            local all, unread = {}, {}
             for _i, m in ipairs(bookdata.maps(D)) do
                 if MIME[(m.path:match("%.(%w+)$") or ""):lower()] then
                     all[#all + 1] = m.id
                     if not m.read then unread[#unread + 1] = m.id end
                 end
             end
-            return unread[1] and unread or all
+            return all, unread
         end
 
-        -- before: what to say first (the scan's result), or nil.
-        function Whereabouts:askReadLabels(before)
+        -- The reader has added maps: pins the places on them, or says when that
+        -- happens. before: what to say first, or nil.
+        function Whereabouts:mapsAdded(before)
             local function info(text) UIManager:show(InfoMessage:new{ text = (before and before .. "\n\n" or "") .. text }) end
             local D = self:getBook()
-            if not bookdata.maps(D)[1] then
-                if before then UIManager:show(InfoMessage:new{ text = before }) end
-                return
+            local _all, unread = self:mapsToPin(D)
+            if not unread[1] then
+                if bookdata.maps(D)[1] and not _all[1] then
+                    info(_("Gemini can't read this kind of picture. Choose another under This Book → Book's Maps."))
+                elseif before then
+                    UIManager:show(InfoMessage:new{ text = before })
+                end
+            elseif self.ai and self.ai.scope ~= "offline" then
+                info(_("Map added. The places are pinned on it when the scan has finished."))
+            elseif self.ai or not next(D.places) then
+                info(_("Map added. Choose Scan Book for Places: its scan also pins the places on the book's maps."))
+            elseif self:geminiKey() == "" then
+                info(_("Map added. Pinning the places on it needs a Gemini API key. Add one under Settings, then choose Scan Book for Places."))
+            else
+                self:readMapLabels()
             end
-            local todo = readable(D)
-            if not todo[1] then
-                info(_("Gemini can't read this kind of picture. Choose another under This Book → Book's Maps."))
-                return
-            end
-            if not next(D.places) then
-                info(_("No places yet. Choose Scan Book for Places first, then Pin Places on the Maps."))
-                return
-            end
-            if self:geminiKey() == "" then
-                info(_("Pinning places on the maps needs a Gemini API key. Add one under Settings."))
-                return
-            end
-            local ask = #todo == 1 and _("Pin the places on this map?\n\n1 request.")
-                or T(_("Pin the places on these %1 maps?\n\n%1 requests."), #todo)
-            UIManager:show(ConfirmBox:new{
-                text = (before and before .. "\n\n" or "") .. ask,
-                ok_text = _("Pin"),
-                ok_callback = function() self:guarded("readMapLabels") end,
-            })
         end
 
         function Whereabouts:readMapLabels()
-            if self.ai then
-                info(_("Places are being found. Pin them on the maps when that has finished."))
-                return
-            end
+            if self.ai then return self:scanRunning() end
             local ok, waits, connected = pcall(function()
                 local manager = require("ui/network/manager")
                 local linked = manager:isConnected()
@@ -504,25 +494,41 @@ return {
                 end
                 return
             end
+            if self:pinPlaces() then self:showProgress() end
+        end
+
+        -- The last step of a scan: pins the places found on the book's own maps.
+        -- before(): the scan's result, said together with how this went; again: what
+        -- the Scan Again button does when chapters were missed. False: nothing to pin.
+        function Whereabouts:pinPlaces(before, again)
             local D = self:getBook()
-            local run = { D = D, scope = "labels", todo = readable(D), done = {}, sent = 0,
-                n = { on_map = 0, near = 0 }, client = self:geminiClient() }
-            if not run.todo[1] then return end
+            local _all, unread = self:mapsToPin(D)
+            if not unread[1] or not next(D.places) then return false end
+            local run = { D = D, scope = "labels", todo = unread, done = {}, sent = 0, unreadable = 0,
+                n = { on_map = 0, near = 0 }, client = self:geminiClient(), before = before, retry = again }
             self.ai = run
+            self:scanPhase(run, "pinning")
             self:aiLater(run, 0.1, "aiMapLabels")
+            return true
         end
 
         -- One request per map, one after another.
         function Whereabouts:aiMapLabels(run)
             run.again = function() self:aiMapLabels(run) end
-            -- A map removed meanwhile is simply left out.
-            while run.todo[#run.done + 1] and not bookdata.map(run.D, run.todo[#run.done + 1]) do
+            self:scanPhase(run, "pinning")
+            -- A map removed meanwhile is simply left out, and so is a damaged one:
+            -- trying it again would not help.
+            local m, data
+            while run.todo[#run.done + 1] do
+                m = bookdata.map(run.D, run.todo[#run.done + 1])
+                data = m and self:bookFileContent(m.path)
+                if data then break end
+                if m then
+                    m.read, run.unreadable, self.book_dirty = true, run.unreadable + 1, true
+                end
                 table.remove(run.todo, #run.done + 1)
             end
-            if not run.todo[#run.done + 1] then return self:aiMapsDone(run) end
-            local m = bookdata.map(run.D, run.todo[#run.done + 1])
-            local data = m and self:bookFileContent(m.path)
-            if not data then return self:aiStop(run, _("The book's map could not be read."), true) end
+            if not data then return self:aiMapsDone(run) end
             local names, seen = {}, {}
             for _k, p in pairs(run.D.places) do
                 if p.name and not seen[p.name] then
@@ -563,21 +569,26 @@ return {
         -- Every map read (or removed meanwhile): says how it went.
         function Whereabouts:aiMapsDone(run)
             self.ai = nil
-            local n = run.last
-            if #run.done == 0 then
-                info(_("No maps left to read."))
-            elseif #run.done == 1 then
-                info(T(N_("Map read: 1 place on it, %2 beside one, %3 not on it.",
-                    "Map read: %1 places on it, %2 beside one, %3 not on it.", n.on_map), n.on_map, n.near, n.off))
-            else
-                local off = 0
-                for _k, p in pairs(run.D.places) do
-                    if not (type(p.spots) == "table" and next(p.spots)) then off = off + 1 end
+            self:closeProgress()
+            self:saveBook()
+            local pinned, total, lines = 0, 0, { run.before and run.before() }
+            for _k, p in pairs(run.D.places) do
+                total = total + 1
+                for _i, id in ipairs(run.done) do
+                    if bookdata.spot(run.D, p, id) then pinned = pinned + 1 break end
                 end
-                info(T(_("%1 maps read. %2 places on them, %3 beside one, %4 not on any."),
-                    #run.done, run.n.on_map, run.n.near, off))
+            end
+            if #run.done == 1 then
+                lines[#lines + 1] = T(_("%1 of %2 places are pinned on the book's map."), pinned, total)
+            elseif #run.done > 1 then
+                lines[#lines + 1] = T(_("%1 of %2 places are pinned on the book's %3 maps."), pinned, total, #run.done)
+            end
+            if run.unreadable > 0 then
+                lines[#lines + 1] = T(N_("1 of the book's maps could not be read.", "%1 of the book's maps could not be read.", run.unreadable), run.unreadable)
             end
             self:refreshView(true)
+            if not lines[1] then return info(_("No maps left to read.")) end
+            self:scanDone(table.concat(lines, "\n\n"), run.retry)
         end
     end,
 }
