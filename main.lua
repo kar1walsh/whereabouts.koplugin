@@ -112,10 +112,14 @@ function Whereabouts:addToMainMenu(menu_items)
 end
 
 function Whereabouts:menuItems()
+    local function scan(kind)
+        return entry(function() return self:scanMenuText(kind) end, function() self:scanMenuTap(kind) end)
+    end
     return {
         entry(_("Open Map"), function() self:onWhereaboutsOpen() end),
         entry(_("List of Places"), function() self:onWhereaboutsList() end),
-        entry(function() return self:aiMenuText("book") end, function() self:aiMenuTap("book") end),
+        scan("book"),
+        { text = _("More Scans"), sub_item_table = { scan("offline"), scan("chapter"), scan("offline_chapter") } },
         {
             text = _("Spoiler Guard"),
             help_text = _("Hides places you haven't reached yet. Set for each book."),
@@ -125,13 +129,7 @@ function Whereabouts:menuItems()
         {
             text = _("This Book"),
             sub_item_table = {
-                entry(function() return self:aiMenuText("chapter") end, function() self:aiMenuTap("chapter") end),
                 entry(_("Book's Maps"), function() self:guarded("bookMapsDialog") end),
-                {
-                    text = _("Pin Places on the Maps"),
-                    enabled_func = function() return require("whereabouts/bookmap").active(self:getBook()) end,
-                    callback = function() self:guarded("askReadLabels") end,
-                },
                 { text = _("Where It's Set"), sub_item_table = self:kindMenu() },
             },
         },
@@ -406,7 +404,7 @@ end
 function Whereabouts:at(pos)
     local C = self:chapters()
     local ok, n = pcall(function() return C:supported() and C:count() or nil end)
-    return { pos = pos or (self:currentPos()), guard = self:guardOn(), chapters = ok and n or nil }
+    return { pos = pos or (self:currentPos()), guard = self:guardOn(), chapters = ok and n or nil, offline = true }
 end
 
 function Whereabouts:closePack()
@@ -571,6 +569,7 @@ function Whereabouts:openMap(scope, target, map_id, empty)
         view = view,
     })
     if widget and model.note then widget:say(model.note) end
+    if widget and not target and (self:offerScan(D) or self:offerMapUpdate()) then return end
     if not widget or #model.pins > 0 or model.views then return end
     if self.ai then
         info(_("No places yet. They will appear here as the scan goes on."))
@@ -580,12 +579,14 @@ function Whereabouts:openMap(scope, target, map_id, empty)
         info(_("The chapters have changed since the scan, so Spoiler Guard hides its places. Scan the book again."))
     elseif not self:chapters():supported() then
         info(_("No places yet. Select a name in the text and choose Show on Map."))
-    elseif at.guard and viewmodel.book_map(D, { pos = at.pos, guard = false, chapters = at.chapters })[1] then
+    elseif at.guard and viewmodel.book_map(D, { pos = at.pos, guard = false, chapters = at.chapters, offline = true })[1] then
         info(_("No places have come up by this page. They appear on the map as you read."))
     elseif next(D.places) and not self:anyPlaceOn(D, view.map) then
         -- The book has places, just none this map can show.
         if view.map ~= bookmap.WORLD then
-            info(_("None of the book's places are on this map yet. Choose Pin Places on the Maps."))
+            local m = bookdata.map(D, view.map)
+            info(m and m.read and _("None of the book's places are on this map.")
+                or _("The book's places are not pinned on this map yet. Choose Scan Book for Places to finish the scan."))
         elseif bookmap.active(D) then
             info(_("None of these places are on the world map. Choose another with the Maps button."))
         else
@@ -811,7 +812,9 @@ end
 -- Gazetteer rows ranked by the book's context at pos, best first (a copy).
 -- Confirmed places say best where the book is set; without any, guesses do.
 function Whereabouts:rankedRows(D, rows, pos)
-    local confirmed = bookdata.places_of(D, viewmodel.visible(D, self:at(pos)))
+    local at = self:at(pos)
+    at.offline = nil
+    local confirmed = bookdata.places_of(D, viewmodel.visible(D, at))
     local ctx = #confirmed > 0 and rank.context(confirmed) or self:bookContext(D, pos)
     return ranked(rows, ctx), ctx
 end
@@ -1046,7 +1049,7 @@ function Whereabouts:showAbout()
     local P, code = self.pack, nil
     if not P then P, code = pack.open(self:packDir()) end
     if P then
-        text = text .. "\n" .. T(_("Map %1"), tostring(P.manifest.version))
+        text = text .. "\n" .. self:mapAboutText(tostring(P.manifest.version))
         if P.manifest.attribution then text = text .. "\n\n" .. P.manifest.attribution end
         if P ~= self.pack then P:close() end
     else
@@ -1061,6 +1064,9 @@ require("whereabouts/ui_list").install(Whereabouts)
 require("whereabouts/ui_settings").install(Whereabouts)
 require("whereabouts/ui_map").install(Whereabouts)
 require("whereabouts/ui_ai").install(Whereabouts)
+require("whereabouts/ui_offline").install(Whereabouts)
+require("whereabouts/ui_progress").install(Whereabouts)
+require("whereabouts/ui_scans").install(Whereabouts)
 require("whereabouts/ui_bookmap").install(Whereabouts)
 
 return Whereabouts
