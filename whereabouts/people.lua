@@ -23,7 +23,7 @@ local TITLES = set("mr mrs ms miss dr doctor captain capt general gen colonel co
 local PLACE_WORDS = set("river creek city town county country territory state province nation lands land reservation "
     .. "agency valley valleys mountain mountains mount hills range peak pass bay lake island islands isle fort street "
     .. "road avenue square bridge station beach falls springs forest desert plains coast harbor harbour port crossing "
-    .. "junction village north south east west")
+    .. "junction village north south east west flats heights meadows butte buttes ridge hollow")
 
 -- Peoples whose name a town, county or river also has.
 local PEOPLES = set("apache apaches arapaho arapahoe arikara assiniboine blackfeet blackfoot caddo cherokee cheyenne "
@@ -52,10 +52,13 @@ end
 -- until it returns true. Returns whether it did.
 local function each(text, name, from, to, fn)
     local pattern = "%f[%w\128-\255]" .. name:gsub("%p", "%%%0") .. "%f[^%w\128-\255]"
-    local a, b = text:find(pattern, from)
+    -- Dashes, curly quotes and the like are not letters: "town—Gibson Flats".
+    -- Blanked byte for byte, so the places found are the same in text.
+    local plain = text:gsub("\226\128[\128-\191]", "   "):gsub("\194[\160-\191]", "  ")
+    local a, b = plain:find(pattern, from)
     while a and b <= to do
         if fn(a, b) then return true end
-        a, b = text:find(pattern, b + 1)
+        a, b = plain:find(pattern, b + 1)
     end
     return false
 end

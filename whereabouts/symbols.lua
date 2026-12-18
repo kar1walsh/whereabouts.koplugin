@@ -8,6 +8,8 @@ symbols.CITY = 100000 -- people today
 symbols.AREA = { country = true, region = true, water = true }
 -- The markers, in the order of the key.
 symbols.ORDER = { "capital", "city", "town", "nature", "historic", "river", "other" }
+-- What the reader may make a place the map calls "other" (Change Symbol).
+symbols.READER = { capital = true, city = true, town = true, nature = true, historic = true, river = true, other = true }
 
 -- Codes of the offline map that say more than its kinds.
 local BY_CODE = { VAL = "nature", CAPE = "nature", BAY = "water", GULF = "water" }

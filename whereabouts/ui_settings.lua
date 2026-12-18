@@ -64,8 +64,30 @@ return {
                     end,
                 },
                 {
+                    text_func = function()
+                        local names = { page = _("Page"), chapter = _("Chapter"), book = _("Book") }
+                        return T(_("Map Opens On: %1"), names[self:openOn() or ""] or _("Default"))
+                    end,
+                    help_text = _("The view the map opens on. Default: the page being read, or its chapter or the whole book when there is nothing to show. Page, Chapter or Book: always that view. Page, Chapter and Book on the map still switch between them."),
+                    sub_item_table_func = function()
+                        local items = {}
+                        for _i, v in ipairs({ { "default", _("Default") }, { "page", _("Page") }, { "chapter", _("Chapter") }, { "book", _("Book") } }) do
+                            items[#items + 1] = {
+                                text = v[2],
+                                radio = true,
+                                checked_func = function() return (self:openOn() or "default") == v[1] end,
+                                callback = function()
+                                    self.settings:saveSetting("open_on", v[1])
+                                    self.settings:flush()
+                                end,
+                            }
+                        end
+                        return items
+                    end,
+                },
+                {
                     text = _("Last Place Mentioned"),
-                    help_text = _("On a page that names no places, the map shows the last place mentioned before it, and says so for a moment. Turned off, the map opens on the chapter there."),
+                    help_text = _("On a page or chapter that names no places, the map shows the last place mentioned before it, even in an earlier chapter, and says so for a moment."),
                     checked_func = function() return self:lastMentioned() end,
                     callback = function()
                         self.settings:saveSetting("last_mentioned", not self:lastMentioned())

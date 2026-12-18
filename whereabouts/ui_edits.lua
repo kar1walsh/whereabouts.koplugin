@@ -13,6 +13,7 @@ local N_ = _.ngettext
 
 local bookdata = require("whereabouts/bookdata")
 local matcher = require("whereabouts/matcher")
+local symbols = require("whereabouts/symbols")
 local viewmodel = require("whereabouts/viewmodel")
 
 
@@ -181,14 +182,42 @@ return {
 
         function Whereabouts:editPlace(pin)
             local box
+            local list = {
+                { text = _("Change Place"), callback = function() self:guarded("changePlace", pin) end },
+                { text = _("Mark as Fictional…"), callback = function() self:guarded("markFictional", pin) end },
+                { text = _("Remove from This Book"), callback = function() self:guarded("removePinPlace", pin) end },
+                { text = _("Cancel") },
+            }
+            if pin.can_change_symbol then
+                table.insert(list, 2, { text = _("Change Symbol…"), callback = function() self:guarded("chooseSymbol", pin) end })
+            end
             box = ButtonDialog:new{
                 title = pin.label or pin.place.name,
-                buttons = rows_closing(function() return box end, {
-                    { text = _("Change Place"), callback = function() self:guarded("changePlace", pin) end },
-                    { text = _("Mark as Fictional…"), callback = function() self:guarded("markFictional", pin) end },
-                    { text = _("Remove from This Book"), callback = function() self:guarded("removePinPlace", pin) end },
-                    { text = _("Cancel") },
-                }),
+                buttons = rows_closing(function() return box end, list),
+            }
+            UIManager:show(box)
+        end
+
+        -- A place the map shows as Other: the reader picks the symbol it gets instead.
+        -- Kept with the book, so a new scan keeps it.
+        function Whereabouts:chooseSymbol(pin)
+            local names = { capital = _("Capital"), city = _("City"), town = _("Town"), nature = _("Nature"),
+                historic = _("Historic"), river = _("River"), other = _("Other") }
+            local key = pin.place.key
+            local box
+            local list = {}
+            for _i, sort in ipairs(symbols.ORDER) do
+                list[#list + 1] = { text = names[sort] .. (pin.symbol == sort and "  ✓" or ""), callback = function()
+                    local D = self:getBook()
+                    D.edits.symbols = D.edits.symbols or {}
+                    D.edits.symbols[key] = sort ~= "other" and sort or nil
+                    self:editDone(key, key, false)
+                end }
+            end
+            list[#list + 1] = { text = _("Cancel") }
+            box = ButtonDialog:new{
+                title = T(_("Symbol for %1"), pin.label or pin.place.name),
+                buttons = rows_closing(function() return box end, list),
             }
             UIManager:show(box)
         end
