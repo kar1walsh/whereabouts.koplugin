@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.2
+
+**The map**
+- Where the whole world is narrower than the screen, a place that shows twice, such as Yokohama at both edges, is named only once, nearest the middle. The other copy is a small dot.
+
 ## 2.4.1
 
 **Fewer wrong places**
