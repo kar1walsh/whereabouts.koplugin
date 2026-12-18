@@ -742,13 +742,22 @@ function MapWidget:_render()
             boxes[#boxes + 1] = { x = h.x - r, y = h.y - r, w = 2 * r, h = 2 * r }
         end
     end
+    -- Where the world is narrower than the screen, a place shown twice is named
+    -- once, nearest the middle; its other copy is a dot.
+    local named = {}
+    for _, h in ipairs(self.hits) do
+        local best = named[h.pin]
+        if not best or math.abs(h.x - self.map_w / 2) < math.abs(best.x - self.map_w / 2) then named[h.pin] = h end
+    end
     for i, h in ipairs(self.hits) do
-        h.label = self:_placeLabel(h, boxes)
-        if not h.label and i <= ALWAYS_LABELLED and not h.area then
-            h.label = self:_placeLabel(h, labels)
-            boxes[#boxes + 1] = h.label
-        elseif h.label then
-            labels[#labels + 1] = h.label
+        if named[h.pin] == h then
+            h.label = self:_placeLabel(h, boxes)
+            if not h.label and i <= ALWAYS_LABELLED and not h.area then
+                h.label = self:_placeLabel(h, labels)
+                boxes[#boxes + 1] = h.label
+            elseif h.label then
+                labels[#labels + 1] = h.label
+            end
         end
         if not h.label then dots[#dots + 1] = h end
     end
