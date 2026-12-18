@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0
+
+**Map Sleep Screen**
+- New setting **Map Sleep Screen**, off until you turn it on. When the device sleeps, it shows the book's map with its places up to your page, and a strip below with the cover, title, chapter, "Chapter 14 of 40", how far you are and a progress bar.
+- It is always the whole book's map, whatever Map Opens On says, and never shows places further on, even with Spoiler Guard off. A book with no places yet gets a plain map.
+- Nothing is sent: it only uses places already found. On power off or restart, for a book you've excluded from sleep screens, or if anything goes wrong, KOReader's own sleep screen is shown.
+- The chapter count is the entries of the book's own table of contents, so title and contents pages count too.
+
 ## 2.4.2
 
 **The map**

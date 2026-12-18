@@ -255,7 +255,8 @@ end
 
 -- The open pack with its gazetteer, tile source and matcher, or nil (after
 -- telling the reader why).
-function Whereabouts:getPack()
+-- quiet: say nothing when there is no map (the sleep screen).
+function Whereabouts:getPack(quiet)
     if self.pack then return self.pack end
     local dir = self:packDir()
     local P, code, why = open_pack(dir)
@@ -266,7 +267,7 @@ function Whereabouts:getPack()
             -- The first sentence, in plain words; the rest (the library's own) is in crash.log.
             text = text .. "\n\n" .. why:gsub("%s*%(.*$", "") .. " " .. _("Details are in crash.log.")
         end
-        self:mapMenuTap(text)
+        if not quiet then self:mapMenuTap(text) end
         return nil
     end
     self.pack = P
@@ -1120,5 +1121,6 @@ require("whereabouts/ui_offline").install(Whereabouts)
 require("whereabouts/ui_progress").install(Whereabouts)
 require("whereabouts/ui_scans").install(Whereabouts)
 require("whereabouts/ui_bookmap").install(Whereabouts)
+require("whereabouts/ui_sleep").install(Whereabouts)
 
 return Whereabouts
