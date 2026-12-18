@@ -183,6 +183,27 @@ local function anchor_of(rec, ctx)
     end
 end
 
+-- A sea or ocean Gemini puts on land, far from any coast ("Atlantic Ocean" in
+-- the middle of America): the position is wrong. LAND_REACH: squares of the
+-- country grid, about 100 km.
+local WATER = { ocean = true, sea = true, gulf = true, strait = true, straits = true, channel = true }
+local OCEANS = { atlantic = true, pacific = true, arctic = true, antarctic = true }
+local LAND_REACH = 3
+local land
+local function is_water(name, ctx)
+    local n = ctx.fold(name or "")
+    if OCEANS[n] then return true end
+    for w in n:gmatch("%S+") do
+        if WATER[w] then return true end
+    end
+    return false
+end
+local function water_on_land(ai, rec, ctx)
+    if not (is_water(ai.name, ctx) or is_water(rec.name, ctx)) or not ai.lat or not ai.lon then return false end
+    land = land or require("whereabouts/countrynames").new(require("whereabouts/countrydata"))
+    return land:inland(ai.lat, ai.lon, LAND_REACH)
+end
+
 -- Where rec's place is: { row = database place, point = where on a river } or { ai = fields of an
 -- approximate place }, or nil when the record does not settle it, with
 -- "mismatch" when Gemini's pick is not what it says it means.
@@ -209,7 +230,16 @@ local function locate(rec, norm, ctx)
     if not row then
         for _, name in ipairs({ rec.modern_name or rec.name, rec.name }) do
             local n = ctx.fold(name)
-            row = row or settle(ctx.lookup(n), rec)
+            local rows = ctx.lookup(n)
+            -- "Atlantic Ocean" is not Atlantic County.
+            if is_water(rec.modern_name, ctx) then
+                local wet = {}
+                for _, r in ipairs(rows) do
+                    if is_water(r.name, ctx) then wet[#wet + 1] = r end
+                end
+                rows = wet
+            end
+            row = row or settle(rows, rec)
             if rec.type == "river" then
                 row = row or settle(ctx.lookup(n .. " river"), rec) or settle(ctx.lookup("river " .. n), rec)
             end
@@ -473,7 +503,12 @@ local function check(rec, part, ctx)
     local doubt = not (place and place.ai and place.ai.fictional)
         and people.in_passage(part.text, rec.name, start, stop, ctx, place and place.row, rec.type)
     if not doubt and place and not ctx.chosen(norm) then
-        if place.ai and place.ai.fictional then
+        local guessed = not full and place.ai and not place.ai.fictional
+        if people.vessel(quote, rec.name, rec.modern_name, ctx.fold) then doubt = "vessel"
+        elseif guessed and (people.titled(rec.name, ctx.fold) or people.titled(rec.modern_name or "", ctx.fold)) then
+            doubt = "person"
+        elseif guessed and water_on_land(place.ai, rec, ctx) then doubt = "wrong_spot"
+        elseif place.ai and place.ai.fictional then
             -- "Clara's orchard": nothing more than a character's name.
             if ctx.characters[norm] then doubt = people.unsupported(part.text, rec.name, ctx, nil, rec.type, false, true) end
         elseif other_name(rec, full, norm, ctx) then doubt = "mismatch"

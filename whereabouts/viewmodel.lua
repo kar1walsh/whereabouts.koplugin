@@ -337,7 +337,7 @@ function viewmodel.review(D, at)
                 -- A name Gemini passed over here but placed elsewhere is on the map already.
                 local placed = (u.why == "skipped" or u.why == "rejected" or u.why == "alone") and confirmed_at(u.norm) ~= nil
                 -- Characters are not worth asking about.
-                local character = u.why == "person" or (D.ai.characters and D.ai.characters[u.norm] or 0) >= bookdata.MIN_SIGNS
+                local character = u.why == "person" or u.why == "vessel" or (D.ai.characters and D.ai.characters[u.norm] or 0) >= bookdata.MIN_SIGNS
                 if not placed and not character and not settled(u.norm) and not (at.guard and bookdata.before(at.pos, { ch = ch, off = u.off })) then
                     add(names, { group = "unresolved", norm = u.norm, text = u.name, ch = ch, quote = u.quote,
                         why = u.why })

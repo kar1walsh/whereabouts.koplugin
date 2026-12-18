@@ -32,6 +32,24 @@ function M:_row(y)
     return row
 end
 
+-- Whether every square of the grid within reach of lat, lon is in a country:
+-- about 40 km a square at the equator, less further north and south.
+function M:inland(lat, lon, reach)
+    local size = self.data.size
+    local x, y = geo.project(lon, lat, math.log(size / geo.TILE) / math.log(2))
+    x, y = math.floor(x), math.floor(y)
+    for dy = -reach, reach do
+        local yy = y + dy
+        if yy < 0 or yy >= size then return false end
+        local row = self:_row(yy)
+        for dx = -reach, reach do
+            local id = row:byte((x + dx) % size + 1)
+            if not id or id == 0 then return false end
+        end
+    end
+    return true
+end
+
 -- The names printed at zoom z: { x, y, w, h, id, sx, sy }, in world pixels; id is the
 -- country's number, 0 for a city, -1 for something else; sx, sy: where the picture
 -- countrydata.png has the map under it, if it has.

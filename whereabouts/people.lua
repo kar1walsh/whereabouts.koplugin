@@ -52,7 +52,7 @@ end
 -- until it returns true. Returns whether it did.
 local function each(text, name, from, to, fn)
     local pattern = "%f[%w\128-\255]" .. name:gsub("%p", "%%%0") .. "%f[^%w\128-\255]"
-    -- Dashes, curly quotes and the like are not letters: "town—Gibson Flats".
+    -- Dashes, curly quotes and the like are not letters: "town—Miller Flats".
     -- Blanked byte for byte, so the places found are the same in text.
     local plain = text:gsub("\226\128[\128-\191]", "   "):gsub("\194[\160-\191]", "  ")
     local a, b = plain:find(pattern, from)
@@ -239,6 +239,50 @@ function people.foreign(text)
         seen, answer = text, n < #text / 1000
     end
     return answer
+end
+
+-- A ship named after a place is not the place. Its modern name is a ship's
+-- ("RMS China"), or the passage puts the name in quotation marks beside a ship
+-- word: "a passenger by the 'Rangoon'", "the 'China'—the only steamer".
+local SHIP = set("rms ss hms uss sms mv ms ps hmas hmcs")
+local SHIP_WORDS = set("steamer steamers steamship steamships ship ships vessel vessels boat liner packet "
+    .. "frigate schooner yacht clipper aboard passenger passengers crew")
+local OPEN = { ["'"] = true, ['"'] = true, ["\226\128\152"] = true, ["\226\128\156"] = true }
+local CLOSE = { ["'"] = true, ['"'] = true, ["\226\128\153"] = true, ["\226\128\157"] = true }
+
+local function in_quotation_marks(quote, name)
+    local from = 1
+    while true do
+        local a, b = quote:find(name, from, true)
+        if not a then return false end
+        local before = quote:sub(math.max(1, a - 3), a - 1)
+        local after = quote:sub(b + 1, b + 4):gsub("^[,%.!%?;:]", "")
+        if (OPEN[before:sub(-1)] or OPEN[before]) and (CLOSE[after:sub(1, 1)] or CLOSE[after:sub(1, 3)]) then
+            return true
+        end
+        from = b + 1
+    end
+end
+
+function people.vessel(quote, name, modern, fold_text)
+    local first = fold_text(modern or ""):match("^(%S+) ")
+    if first and SHIP[first] then return true end
+    if not in_quotation_marks(quote, name) then return false end
+    for w in fold_text(quote):gmatch("%S+") do
+        if SHIP_WORDS[w] then return true end
+    end
+    return false
+end
+
+-- A person by title, "Lord Albemarle", "Captain Speedy"; not "Lord Howe Island".
+function people.titled(name, fold_text)
+    local words = {}
+    for w in fold_text(name):gmatch("%S+") do words[#words + 1] = w end
+    if #words < 2 or not TITLES[words[1]] then return false end
+    for i = 2, #words do
+        if PLACE_WORDS[words[i]] or IN_NAME[words[i]] then return false end
+    end
+    return true
 end
 
 -- Why nothing in a chapter shows that a name is a place: "person", "alone" (no
