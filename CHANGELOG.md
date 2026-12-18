@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.4.1
+
+**Fewer wrong places**
+- A ship named after a place, such as the steamer *China* in Around the World in Eighty Days, is no longer put on the map as that place.
+- A person with a title, such as "Lord Albemarle", is no longer put on the map. Places like "Lord Howe Island" still are.
+- An ocean or sea that Gemini puts far inland is left off the map, and an ocean is never matched to a town or county of the same name, such as Atlantic County.
+
 ## 2.4.0
 
 **Opening the map**
