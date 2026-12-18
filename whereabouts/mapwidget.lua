@@ -95,8 +95,9 @@ local MapWidget = InputContainer:extend{
 local KEY_H, KEY_H_TWO, KEY_SIZE = 33, 42, 15
 
 function MapWidget:_measure()
-    self.screen_w = Screen:getWidth()
-    self.screen_h = Screen:getHeight()
+    -- still = { w, h }: only a picture of the map, never shown (the sleep screen).
+    self.screen_w = self.still and self.still.w or Screen:getWidth()
+    self.screen_h = self.still and self.still.h or Screen:getHeight()
     self.map_w = self.screen_w
     self.dimen = Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.screen_h }
 end
@@ -145,7 +146,7 @@ end
 function MapWidget:_layout()
     self.bar_h = self.row_h
     self.key_h = Screen:scaleBySize(self.key_two and KEY_H_TWO or KEY_H)
-    local map_h = self.screen_h - self.bar_h - self.key_h
+    local map_h = self.still and self.screen_h or self.screen_h - self.bar_h - self.key_h
     if self.map_bb and self.map_h ~= map_h then
         self.map_bb:free()
         self.map_bb = nil
@@ -155,6 +156,7 @@ function MapWidget:_layout()
     -- so redrawing or panning a little does not thrash the LRU.
     self.source:ensure_capacity(math.max(64,
         2 * tilesource.max_visible(self.map_w, self.map_h) + 16))
+    if self.still then return end
 
     local map_range = Geom:new{ x = 0, y = 0, w = self.map_w, h = self.map_h }
     self.ges_events = {
@@ -235,6 +237,7 @@ end
 -- a symbol at the bottom edge could make the strip go up and down with every redraw.
 -- The map gets taller or shorter at the bottom; what is on it stays where it is.
 function MapWidget:_sizeKey()
+    if self.still then return self:_constrain() end
     local map_h, cx, cy = self.map_h, self.cx, self.cy
     self.map_h = self.screen_h - self.bar_h - Screen:scaleBySize(KEY_H)
     self.cy = cy + (self.map_h - map_h) / 2

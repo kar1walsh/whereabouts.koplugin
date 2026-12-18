@@ -106,6 +106,15 @@ return {
                         if view and view.widget then view.widget:update{ scale = self:mapScale() } end
                     end,
                 },
+                {
+                    text = _("Map Sleep Screen"),
+                    help_text = _("When the device sleeps, show the book's map with its places up to your page, and the cover, chapter and how far you are. It never shows places further on, whatever Spoiler Guard says. A book with no places gets a plain map.\n\nOn a Kindle with ads, Amazon shows its own sleep screen instead."),
+                    checked_func = function() return self:sleepScreenOn() end,
+                    callback = function()
+                        self.settings:saveSetting("sleep_screen", not self:sleepScreenOn())
+                        self.settings:flush()
+                    end,
+                },
             }
             -- Only while there is a map to get: otherwise its version is under About.
             if self.map_run or not self:mapVersion() or self:mapOutdated() then
