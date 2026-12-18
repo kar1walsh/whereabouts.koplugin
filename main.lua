@@ -436,6 +436,13 @@ function Whereabouts:lastMentioned()
     return self.settings:readSetting("last_mentioned") ~= false
 end
 
+-- The view the map opens on: "page", "chapter" or "book" (Settings, Map Opens On).
+-- nil (Default): the page, or the chapter or book when there is nothing to show.
+function Whereabouts:openOn()
+    local s = self.settings:readSetting("open_on")
+    return (s == "page" or s == "chapter" or s == "book") and s or nil
+end
+
 -- Whether the world map has a scale: yes, until the reader turns it off.
 function Whereabouts:mapScale()
     return self.settings:readSetting("map_scale") ~= false
@@ -537,6 +544,12 @@ function Whereabouts:openMap(scope, target, map_id, empty)
     if not self:getPack() then return end -- also for its place list, on the book's map too
     local D = self:getBook()
     local at = self:at()
+    -- Show on Map opens on the page it was chosen on; otherwise the reader's choice.
+    -- A view the reader chose stays, even with no places to show.
+    if not scope and not target and self:openOn() then
+        scope = self:openOn()
+        empty = empty or scope
+    end
     local view = { kind = "book", at = at, page = "", scope = scope, map_by_hand = map_id ~= nil, empty = empty }
     for k, v in pairs(target or {}) do view[k] = v end
     if self:chapters():supported() then
@@ -613,12 +626,35 @@ local VIEWS = { page = _("Page"), chapter = _("Chapter"), book = _("Book") }
 
 -- The last place named on the pages before this one, as a list of one mention
 -- (empty: none). story: the pins to choose from, if any. view.before keeps the texts.
-function Whereabouts:mentionedBefore(D, view, story)
+-- Further back than PAGES_BACK, even in an earlier chapter, it is the last place the
+-- scan found before this page. pins: the places the map can show.
+function Whereabouts:mentionedBefore(D, view, story, pins)
     if not self:lastMentioned() then return {} end
-    local C = self:chapters()
-    if not C:supported() then return {} end
     local wanted = {}
     for _, pin in ipairs(story) do wanted[pin.place.key] = true end
+    local C = self:chapters()
+    if C:supported() then
+        local found = self:namedOnPagesBefore(D, view, story, wanted)
+        if found then return { found } end
+    end
+    if view.key then return {} end -- Show on Map: the place chosen on this page
+    local shown = {}
+    for _, pin in ipairs(pins or {}) do shown[pin.place.key] = true end
+    local visible = viewmodel.visible(D, view.at)
+    for pass = 1, #story > 0 and 2 or 1 do
+        for i = #visible, 1, -1 do
+            local m = visible[i]
+            if shown[m.key] and (pass == 2 or #story == 0 or wanted[m.key])
+                and m.ch and m.off and not bookdata.before(view.at.pos, m) then
+                return { { key = m.key } }
+            end
+        end
+    end
+    return {}
+end
+
+function Whereabouts:namedOnPagesBefore(D, view, story, wanted)
+    local C = self:chapters()
     view.before = view.before or {}
     for n = 1, PAGES_BACK do
         if view.before[n] == nil then
@@ -628,10 +664,10 @@ function Whereabouts:mentionedBefore(D, view, story)
         if not view.before[n] then break end
         local found = viewmodel.page_mentions(D, view.at, view.before[n])
         for i = #found, 1, -1 do
-            if #story == 0 or wanted[found[i].key] then return { found[i] } end
+            if #story == 0 or wanted[found[i].key] then return found[i] end
         end
     end
-    return {}
+    return nil
 end
 
 -- Gives every pin its symbol. The offline map knows how big a town is.
@@ -647,6 +683,12 @@ function Whereabouts:addSymbols(D, pins)
     end
     for _, pin in ipairs(pins) do
         pin.symbol = symbols.of(pin.place, rows[pin.place.id], D.ai and D.ai.capitals, pin.label)
+        -- Only an "other" place may be given another symbol by the reader (Change Symbol).
+        if pin.symbol == "other" then
+            pin.can_change_symbol = true
+            local chosen = D.edits.symbols and D.edits.symbols[pin.place.key]
+            if chosen and symbols.READER[chosen] then pin.symbol = chosen end
+        end
     end
     return pins
 end
@@ -688,13 +730,19 @@ function Whereabouts:bookModel(D, view)
     -- last place of the story named before it, and the map opens on that.
     local earlier, none = nil, #page == 0
     if #page == 0 or clear and #viewmodel.pins_of(story, page) == 0 then
-        local before = self:mentionedBefore(D, view, story)
+        local before = self:mentionedBefore(D, view, story, pins)
         earlier = before[1]
         for _, m in ipairs(page) do before[#before + 1] = m end
         page = before
     end
     local shown = { page = viewmodel.pins_of(pins, page), chapter = in_chapter, book = pins }
     local scope = view.scope or "page"
+    -- A chapter with no places so far shows the last place mentioned before it.
+    local chapter_earlier
+    if scope == "chapter" and #in_chapter == 0 and not target then
+        chapter_earlier = earlier or self:mentionedBefore(D, view, {}, pins)[1]
+        if chapter_earlier then shown.chapter = viewmodel.pins_of(pins, { chapter_earlier }) end
+    end
     if target then
         -- It was selected on this page, so the map opens on the page; every view shows it.
         local function has(list)
@@ -743,6 +791,10 @@ function Whereabouts:bookModel(D, view)
                     name = pin.label or pin.place.name }
             end
         end
+    elseif scope == "chapter" and chapter_earlier and #shown.chapter > 0 then
+        local pin = shown.chapter[1]
+        note = { above = _("No places in this chapter so far"), text = _("Last Place Mentioned:"),
+            name = pin.label or pin.place.name }
     end
     local home = viewmodel.latest(D, view.at, focus or scope == "book" and story or shown[scope], page)
         or viewmodel.latest(D, view.at, shown[scope], page)
