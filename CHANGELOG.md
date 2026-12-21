@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.2
+
+**My Atlas**
+- New page **Settings → Atlas Settings**, under Map Sleep Screen.
+- **Places to Show**: choose which of towns, cities, capitals and countries My Atlas shows.
+- **Finished Books Only**: leaves out the books you are still reading. A book counts as finished when you reach its last chapter, or mark it as finished in KOReader.
+- **Keep Deleted Books in My Atlas** is now on this page too.
+- These also apply to My Atlas as a sleep screen. Nothing is deleted: what you leave out comes back when you turn it on again.
+
 ## 2.6.1
 
 **Sleep screen**
