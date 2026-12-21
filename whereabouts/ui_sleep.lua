@@ -12,7 +12,10 @@
 -- its own turning, refreshing and unlocking. On a poweroff or reboot screen, for
 -- a book excluded from sleep screens, or if anything fails, KOReader's own sleep
 -- screen is left as it is.
+local DataStorage = require("datastorage")
 local Device = require("device")
+local LuaSettings = require("luasettings")
+local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local T = require("ffi/util").template
 local _ = require("gettext")
@@ -37,7 +40,28 @@ local function text_at(bb, text, face, x, y, w, bold)
     return h
 end
 
+-- The settings, when no book is open.
+function M.saved()
+    return LuaSettings:open(DataStorage:getSettingsDir() .. "/whereabouts.lua")
+end
+
+-- On a Kindle with ads KOReader leaves the sleep screen to Amazon, and never asks
+-- for a picture. While Map Sleep Screen is on, KOReader draws it there too, as on
+-- any other Kindle. With no book open the saved setting is asked.
+function M.past_ads(dev)
+    if dev.isSpecialOffers ~= true or not dev.supportsScreensaver or dev.whereabouts_supports then return end
+    dev.whereabouts_supports = dev.supportsScreensaver
+    dev.supportsScreensaver = function(d)
+        local reader = package.loaded["apps/reader/readerui"]
+        local wb = reader and reader.instance and reader.instance.whereabouts
+        local on
+        if wb and wb.sleepScreenOn then on = wb:sleepScreenOn() else on = M.saved():isTrue("sleep_screen") end
+        return on or d:whereabouts_supports()
+    end
+end
+
 function M.install(Whereabouts)
+    M.past_ads(Device)
 
     function Whereabouts:sleepScreenOn()
         return self.settings:isTrue("sleep_screen")
@@ -71,7 +95,7 @@ function M.install(Whereabouts)
     -- Whether KOReader draws the sleep screen here. On Android and PocketBook the device
     -- shows its own, which no plugin can change.
     function Whereabouts:sleepScreenHere()
-        return not Device.supportsScreensaver or Device:supportsScreensaver() == true
+        return Device.isSpecialOffers == true or not Device.supportsScreensaver or Device:supportsScreensaver() == true
     end
 
     function Whereabouts:endMapItem()
@@ -106,7 +130,7 @@ function M.install(Whereabouts)
         return {
             {
                 text = _("Use the Map as Sleep Screen"),
-                help_text = _("When the device sleeps, show a map, with the cover, the chapter, a line from the book and how far you are. It never shows anything past your page, whatever Spoiler Guard says. A book with no places gets a plain map.\n\nOn a Kindle with ads, Amazon shows its own sleep screen instead."),
+                help_text = _("When the device sleeps, show a map, with the cover, the chapter, a line from the book and how far you are. It never shows anything past your page, whatever Spoiler Guard says. A book with no places gets a plain map."),
                 checked_func = function() return self:sleepScreenOn() end,
                 callback = function() set("sleep_screen", not self:sleepScreenOn()) end,
                 separator = true,
@@ -403,6 +427,70 @@ function M.install(Whereabouts)
         return bb
     end
 
+    -- With no book open the sleep screen is the last book's, as KOReader's cover is. When a
+    -- book closes, what the picture needs from an open book is noted: no text of the book.
+    function Whereabouts:sleepRemember()
+        if not (self:sleepScreenOn() and self.ui and self.ui.document) then return end
+        local ui, at, last = self.ui, self:at(), nil
+        if not (ui.doc_settings and ui.doc_settings:isTrue("exclude_screensaver")) then
+            local props = ui.doc_props or {}
+            last = { file = ui.document.file, title = props.display_title or props.title,
+                pos = at.pos, chapters = at.chapters }
+            pcall(function() last.chapter = ui.toc:getTocTitleOfCurrentPage() end)
+            pcall(function() last.page, last.pages = ui:getCurrentPage(), ui.document:getPageCount() end)
+            last.number, last.numbers = self:chapterNumber()
+        end
+        self.settings:saveSetting("sleep_last", last)
+        self.settings:flush()
+    end
+
+    -- The picture with no book open, or nil. bookinfo: KOReader's, for the cover.
+    function M.resting(settings, bookinfo)
+        local last = settings:readSetting("sleep_last")
+        if type(last) ~= "table" or type(last.file) ~= "string" then return nil end
+        local there = lfs.attributes(last.file, "mode") == "file"
+        local file = there and last.file or nil
+        local doc = file and { file = file, getPageCount = function() return last.pages end }
+        local wb = Whereabouts:extend{
+            settings = settings,
+            ui = {
+                document = doc,
+                doc_props = { display_title = last.title },
+                bookinfo = { getCoverImage = function() return bookinfo and bookinfo:getCoverImage(nil, file) end },
+                toc = { getTocTitleOfCurrentPage = function() return last.chapter end },
+                getCurrentPage = function() return last.page end,
+            },
+            at = function() return { pos = last.pos, guard = true, chapters = last.chapters, offline = true } end,
+            chapterNumber = function() return last.number, last.numbers end,
+            bookProblem = function() end, -- it is told when the book is opened
+            bookFileContent = function(_self, path)
+                local ok, data = pcall(function()
+                    local book = require("document/documentregistry"):openDocument(file)
+                    local got = book and (not book.loadDocument or book:loadDocument(false))
+                        and book.getDocumentFileContent and book:getDocumentFileContent(path)
+                    if book then book:close() end
+                    return got
+                end)
+                return ok and type(data) == "string" and data or nil
+            end,
+        }
+        local ok, bb = pcall(function()
+            if there then return wb:sleepPicture() end
+            -- The book is gone: only My Atlas has something to show.
+            if wb:sleepMap() ~= "atlas" or not next(wb:atlasBooks()) then return nil end
+            local w, h = Device.screen:getWidth(), Device.screen:getHeight()
+            if w > h then w, h = h, w end
+            local map, _latest, caption = wb:stillMap(w, h)
+            if map and caption then paint_caption(map, caption, w, h, Device.screen:scaleBySize(12)) end
+            return map
+        end)
+        pcall(wb.dropPicture, wb)
+        bookmap.skip = {}
+        pcall(wb.closePack, wb)
+        if not ok then error(bb, 0) end
+        return bb
+    end
+
     -- KOReader's sleep screen, with the map in place of the cover when it is on.
     local found, Screensaver = pcall(require, "ui/screensaver")
     if found and type(Screensaver) == "table" and Screensaver.setup and not Screensaver.whereabouts_setup then
@@ -412,9 +500,18 @@ function M.install(Whereabouts)
             if event then return end -- poweroff or reboot: KOReader's own
             local ui = require("apps/reader/readerui").instance
             local wb = ui and ui.whereabouts
-            if not (wb and wb.sleepScreenOn and wb:sleepScreenOn() and ui.document) then return end
-            if ui.doc_settings and ui.doc_settings:isTrue("exclude_screensaver") then return end
-            local ok, bb = pcall(wb.sleepPicture, wb)
+            local ok, bb
+            if ui and ui.document then
+                if not (wb and wb.sleepScreenOn and wb:sleepScreenOn()) then return end
+                if ui.doc_settings and ui.doc_settings:isTrue("exclude_screensaver") then return end
+                ok, bb = pcall(wb.sleepPicture, wb)
+            else
+                if G_reader_settings:isTrue("screensaver_hide_cover_in_filemanager") then return end
+                ok, bb = pcall(function()
+                    local settings = M.saved()
+                    return settings:isTrue("sleep_screen") and M.resting(settings, ss.ui and ss.ui.bookinfo) or nil
+                end)
+            end
             if not ok then logger.warn("Whereabouts: no map sleep screen:", bb) end
             if ok and bb then
                 if ss.image then ss.image:free() end

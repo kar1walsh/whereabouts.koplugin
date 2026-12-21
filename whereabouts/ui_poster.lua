@@ -21,6 +21,19 @@ local ROWS, MOST = 5, 12 -- of places below the map, in two columns: always room
 
 local M = {}
 
+-- KOReader's picture viewer, for the whole screen. KOReader stops with an error when one
+-- is closed, or covered by the sleep screen, before it was drawn: it does not know yet
+-- where it is. So it is told.
+function M.viewer(o)
+    o.fullscreen = true
+    local viewer = require("ui/widget/imageviewer"):new(o)
+    local frame = viewer.main_frame
+    if frame and not frame.dimen then
+        frame.dimen = require("ui/geometry"):new{ x = 0, y = 0, w = Device.screen:getWidth(), h = Device.screen:getHeight() }
+    end
+    return viewer
+end
+
 -- A file name for a book's title.
 function M.file_name(title)
     title = title:gsub("[%c/\\:*?\"<>|]", " "):gsub("%s+", " "):gsub("^[%s%.]+", ""):gsub("%s+$", "")
@@ -144,11 +157,11 @@ function M.install(Whereabouts)
             util.makePath(dir)
             assert(bb:writePNG(path) ~= false)
         end) and util.fileExists(path)
-        UIManager:show(require("ui/widget/imageviewer"):new{
+        local viewer = M.viewer{
             image = bb,
-            fullscreen = true,
             title_text = saved and T(_("Saved in %1"), "koreader" .. FOLDER) or _("The picture could not be saved."),
-        }, "full")
+        }
+        UIManager:show(viewer, "full")
         return true
     end
 
@@ -161,6 +174,7 @@ function M.install(Whereabouts)
         UIManager:scheduleIn(0.3, function()
             -- Another book, or the file browser, may have been opened instead.
             if not self.ui.document or self.book ~= D then return end
+            if Device.screen_saver_mode then return end -- asleep already: the next time the end is reached
             if self:showPoster() then saved:saveSetting("whereabouts_end_map", true) end
         end)
     end

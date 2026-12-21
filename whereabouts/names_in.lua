@@ -23,7 +23,9 @@ end
 function names_in.find(text, names)
     -- Longest first: "Quang Tri City" is not also "Quang Tri".
     local sorted, out = {}, {}
-    for i, name in ipairs(names) do sorted[i] = name end
+    for _, name in ipairs(names) do
+        if name ~= "" then sorted[#sorted + 1] = name end -- it would be found everywhere, for ever
+    end
     table.sort(sorted, function(a, b)
         if #a ~= #b then return #a > #b end
         return a < b

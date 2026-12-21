@@ -651,7 +651,7 @@ local function save_chapter(D, ch, items, summary, ignored)
             elseif not listed[norm] and not choice and (item.accepted or not found[norm]) then
                 listed[norm] = true
                 unresolved[#unresolved + 1] = { name = item.text, norm = norm, quote = item.quote, off = item.off,
-                    why = item.why }
+                    quote_off = item.quote_off, why = item.why }
             end
         end
     end
@@ -821,7 +821,7 @@ function ai_apply.fill_in(D)
                 and not bookdata.is_removed(D, u.norm) and not bookdata.choice(D, u.norm)
                 and not (D.edits.split or {})[u.norm] then
                 bookdata.add_mention(D, { key = k.key, text = u.name, norm = u.norm, ch = ch, off = u.off,
-                    source = "ai", quote = u.quote, times = 1 })
+                    source = "ai", quote = u.quote, quote_off = u.quote_off, times = 1 })
                 filled = filled + 1
             else
                 left[#left + 1] = u

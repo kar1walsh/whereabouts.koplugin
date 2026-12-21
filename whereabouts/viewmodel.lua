@@ -363,7 +363,8 @@ function viewmodel.review(D, at)
                 -- Characters are not worth asking about.
                 local character = u.why == "person" or u.why == "vessel" or (D.ai.characters and D.ai.characters[u.norm] or 0) >= bookdata.MIN_SIGNS
                 if not placed and not character and not settled(u.norm) and not (at.guard and bookdata.before(at.pos, { ch = ch, off = u.off })) then
-                    add(names, { group = "unresolved", norm = u.norm, text = u.name, ch = ch, quote = u.quote,
+                    local ahead = at.guard and u.quote_off and bookdata.before(at.pos, { ch = ch, off = u.quote_off })
+                    add(names, { group = "unresolved", norm = u.norm, text = u.name, ch = ch, quote = not ahead and u.quote or nil,
                         why = u.why })
                 end
             end

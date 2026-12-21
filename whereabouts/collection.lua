@@ -4,6 +4,8 @@
 -- { [place id] = { name, country, code (of the country), symbol, n, lat, lon, near
 -- (true: about there), quote (a line of the book that names it; never sent to
 -- another device) } } }.
+local syncbox = require("whereabouts/syncbox")
+
 local collection = {}
 
 collection.SYMBOLS = { capital = true, city = true, town = true, country = true }
@@ -42,13 +44,20 @@ function collection.put(books, id, book, pins)
 end
 
 -- Puts what another device collected in books: of a book on both, the one read
--- further. True when something came.
-function collection.merge(books, theirs)
+-- further. Read equally far: theirs, unless ours changed since the two last met (mine:
+-- the ids of those books, or true for all). So both end up with the same. True when
+-- something came.
+function collection.merge(books, theirs, mine)
     local came = false
+    theirs = collection.without_quotes(theirs)
     for id, b in pairs(theirs) do
         local old = books[id]
-        if type(b) == "table" and type(b.places) == "table" and type(b.pos) == "table"
-            and (not old or collection.furthest(old.pos, b.pos) ~= old.pos) then
+        local take = not old or collection.furthest(old.pos, b.pos) ~= old.pos
+        if old and not take and collection.furthest(b.pos, old.pos) == b.pos then
+            take = mine ~= true and not (mine and mine[id])
+                and syncbox.write(collection.without_quotes({ old })) ~= syncbox.write({ b })
+        end
+        if take then
             for key, p in pairs(old and old.places or {}) do
                 if p.quote and b.places[key] then b.places[key].quote = p.quote end
             end
@@ -58,18 +67,21 @@ function collection.merge(books, theirs)
     return came
 end
 
--- books as they are sent to another device: without any of the books' text.
+-- books as they are sent to another device: without any of the books' text. What is not
+-- a book is left out.
 function collection.without_quotes(books)
     local out = {}
     for id, b in pairs(books) do
-        local copy, places = {}, {}
-        for k, v in pairs(b) do copy[k] = v end
-        for key, p in pairs(b.places or {}) do
-            places[key] = {}
-            for k, v in pairs(p) do if k ~= "quote" then places[key][k] = v end end
+        if type(b) == "table" and type(b.pos) == "table" and type(b.places) == "table" then
+            local copy, places = {}, {}
+            for k, v in pairs(b) do copy[k] = v end
+            for key, p in pairs(b.places) do
+                places[key] = {}
+                for k, v in pairs(p) do if k ~= "quote" then places[key][k] = v end end
+            end
+            copy.places = places
+            out[id] = copy
         end
-        copy.places = places
-        out[id] = copy
     end
     return out
 end

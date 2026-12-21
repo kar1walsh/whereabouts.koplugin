@@ -14,6 +14,7 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
 local UIManager = require("ui/uimanager")
+local time = require("ui/time")
 local logger = require("logger")
 local T = require("ffi/util").template
 local _ = require("gettext")
@@ -25,10 +26,21 @@ local collection = require("whereabouts/collection")
 local syncbox = require("whereabouts/syncbox")
 
 -- The server's address; nil: Coordinates is not offered.
-local M = { URL = "https://whereabouts-sync.kar1walshkindle.workers.dev", POLL = 0.2, WAIT = 30 }
+local M = { URL = "https://whereabouts-sync.kar1walshkindle.workers.dev", POLL = 0.2, WAIT = 30, TURN = 100 }
 
 local FILE = "/whereabouts_sync.lua"
 local HELLO, PLACES = "hello", "places"
+-- deps for a box locked or opened inside a job. A big one takes a Kindle a second or more:
+-- it is done a little at a time, so that pages still turn.
+local function in_turns(deps)
+    local since = time.now()
+    return setmetatable({ rest = function()
+        if time.to_ms(time.now() - since) < M.TURN then return end
+        coroutine.yield()
+        since = time.now()
+    end }, { __index = deps })
+end
+
 local NO_ANSWER = _("Your other devices' maps couldn't be reached. Check that Wi-Fi is on, then try again.")
 
 local function info(text, seconds) UIManager:show(InfoMessage:new{ text = text, timeout = seconds }) end
@@ -142,7 +154,7 @@ local function exchange(C, o, deps)
         if not status then return nil end
         local send, base = nil, rec.rev
         if status == 200 and rev ~= rec.rev then
-            local theirs = syncbox.open(C.keys, item, box, deps)
+            local theirs = syncbox.open(C.keys, item, box, in_turns(deps))
             if not theirs then
                 logger.warn("Whereabouts: Coordinates: what came could not be opened")
                 return nil
@@ -161,12 +173,13 @@ local function exchange(C, o, deps)
             if send == nil then result = "none" break end
         end
         local changes = rec.changes
+        rec.dirty = true -- until the server has it
         local made
-        status, made = ask(C.keys, "POST", "/v1/item/" .. item, base, syncbox.lock(C.keys, item, send, deps))
+        status, made = ask(C.keys, "POST", "/v1/item/" .. item, base, syncbox.lock(C.keys, item, send, in_turns(deps)))
         if status == 200 then
             rec.rev, result = made, result or "sent"
             -- Changed again while it was on its way: still to be sent.
-            if rec.changes == changes then rec.dirty = nil end
+            if rec.changes == changes then rec.dirty, rec.mine = nil, nil end
             break
         elseif status ~= 409 then return nil end
     end
@@ -240,10 +253,14 @@ function M.install(Whereabouts)
     end
 
     -- Puts theirs in the place of the open book's map. False when it can't be used.
-    function Whereabouts:syncTake(theirs, D)
+    -- item: its record, from inside a job; then it is done a little at a time.
+    function Whereabouts:syncTake(theirs, D, item)
         if self.book ~= D or not self.book_settings or self.ai then return false end
-        local deps = M.deps()
-        syncbox.unpack_book(theirs, function(ch) return self:chapters():chapter_text(ch) end, deps.check)
+        local deps, changes = M.deps(), item and item.changes
+        syncbox.unpack_book(theirs, function(ch) return self.ui.document and self:chapters():chapter_text(ch) end, deps.check,
+            item and in_turns(deps).rest)
+        -- The book was closed or changed, or a scan began, meanwhile: the next time.
+        if item and (self.book ~= D or not self.book_settings or self.ai or item.changes ~= changes) then return false end
         local new, problem = bookdata.migrate(theirs)
         if problem or not new then return false end
         self:dropPicture()
@@ -255,6 +272,30 @@ function M.install(Whereabouts)
         if self.view and self.view.kind == "book" then self:reopenMap() end
         self:refreshList()
         return true
+    end
+
+    -- What 2.6.0 left undone about the passages of a book, once: some did not come back when
+    -- the map came from another device, and of some it is not known where they end.
+    function Whereabouts:settleQuotes()
+        local D, settings = self:getBook(), self.book_settings
+        local missing = syncbox.missing(D)
+        if not settings or not D.mentions[1] or missing == 0 and settings:isTrue("quotes_settled") then return end
+        run(function()
+            local function same() return self.book == D and self.book_settings == settings and self.ui.document ~= nil end
+            if not same() then return end
+            local deps = M.deps()
+            local rest = in_turns(deps).rest
+            local function text(ch) return same() and self:chapters():chapter_text(ch) end
+            syncbox.unpack_book(D, text, deps.check, rest)
+            local noted = syncbox.note_ends(D, text, rest)
+            if not same() or noted == 0 and syncbox.missing(D) == missing and settings:isTrue("quotes_settled") then return end
+            settings:saveSetting("quotes_settled", true)
+            -- Not a change of the map: nothing to send.
+            self.book_dirty, self.sync_taking = true, true
+            local ok, err = pcall(self.saveBook, self)
+            self.sync_taking = nil
+            if not ok then error(err) end
+        end)
     end
 
     -- Brings the open book's map up to date. said: tell the reader how it went.
@@ -292,7 +333,7 @@ function M.install(Whereabouts)
                         item.rev, item.dirty = rev, nil
                     elseif ours and item.dirty then
                         conflict = function() self:syncChoose(D, theirs.D, rev, item) end
-                    elseif self:syncTake(theirs.D, D) then
+                    elseif self:syncTake(theirs.D, D, item) then
                         item.rev, item.dirty = rev, nil
                     else conflict = "later" end
                     return nil
@@ -373,21 +414,29 @@ function M.install(Whereabouts)
                 take = function(theirs, rev, item)
                     if type(theirs.books) ~= "table" or theirs.v ~= 1 then return nil end
                     local ours = self:collectedBooks()
-                    if collection.merge(ours, theirs.books) then self:saveCollected(ours) end
-                    item.rev, item.dirty = rev, nil
+                    if collection.merge(ours, theirs.books, item.mine or item.dirty) then self:saveCollected(ours) end
+                    item.rev = rev
                     local all = shared()
-                    return syncbox.write(all) ~= syncbox.write(theirs.books) and { v = 1, books = all } or nil
+                    if syncbox.write(all) ~= syncbox.write(theirs.books) then return { v = 1, books = all } end
+                    item.dirty, item.mine = nil, nil
+                    return nil
                 end,
             }, deps)
         end)
     end
 
-    function Whereabouts:syncPlacesChanged()
+    -- id: the book whose places changed.
+    function Whereabouts:syncPlacesChanged(id)
         if not self:syncOn() then return end
         local C = group()
         local item = syncbox.item(C.keys, PLACES, M.deps())
         C.items[item] = C.items[item] or { rev = 0 }
         local rec = C.items[item]
+        -- Which books: only when it is known of every change since the last time.
+        if id and (rec.mine or not rec.dirty) then
+            rec.mine = rec.mine or {}
+            rec.mine[id] = true
+        else rec.mine = nil end
         rec.dirty, rec.changes = true, (rec.changes or 0) % 1000 + 1
         save()
     end
@@ -402,7 +451,11 @@ function M.install(Whereabouts)
 
     function Whereabouts:onReaderReady()
         self:oldScansSoon()
-        if self:syncOn() then UIManager:scheduleIn(2, function() if self.ui.document then self:syncMeet() end end) end
+        UIManager:scheduleIn(2, function()
+            if not self.ui.document then return end
+            self:guarded("settleQuotes")
+            self:syncMeet()
+        end)
     end
 
     function Whereabouts:onNetworkConnected() self:syncMeet() end

@@ -65,6 +65,15 @@ return {
                 self:sleepScreenHere() and { text = _("Map Sleep Screen"), sub_item_table_func = function() return self:sleepMenu() end }
                     or self:endMapItem(),
                 {
+                    text = _("Keep Deleted Books in My Atlas"),
+                    help_text = _("My Atlas is made of the books on this device. With this on, it also shows books you deleted and books that are only on your other devices."),
+                    checked_func = function() return self:atlasAll() end,
+                    callback = function()
+                        self.settings:saveSetting("atlas_all", not self:atlasAll())
+                        self.settings:flush()
+                    end,
+                },
+                {
                     text = _("Map Scale"),
                     help_text = _("Kilometres and miles in the corner of the world map. A book's own maps have none."),
                     checked_func = function() return self:mapScale() end,

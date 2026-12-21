@@ -45,13 +45,14 @@ function syncbox.show_code(code) return (code:gsub("(....)(....)(....)", "%1-%2-
 
 -- Writing tables as text -----------------------------------------------------------
 
--- Keys in a fixed order, so that equal tables give equal text. Reading it back runs
--- no code, whatever was received.
+-- Keys in a fixed order, so that equal tables give equal text; numbers as exactly as
+-- KOReader saves them, so that a saved table is still equal. Reading it back runs no
+-- code, whatever was received.
 local function write(v, out, depth)
     local kind = type(v)
     if depth > 40 then error("too deep") end
     if kind == "string" then out[#out + 1] = "s" .. #v .. ":" .. v
-    elseif kind == "number" then out[#out + 1] = "n" .. (v == math.floor(v) and math.abs(v) < 1e15 and ("%d"):format(v) or ("%.17g"):format(v)) .. ";"
+    elseif kind == "number" then out[#out + 1] = "n" .. (v == math.floor(v) and math.abs(v) < 1e15 and ("%d"):format(v) or ("%.14g"):format(v)) .. ";"
     elseif kind == "boolean" then out[#out + 1] = v and "t" or "f"
     elseif kind == "table" then
         local keys = {}
@@ -118,7 +119,7 @@ end
 local function each_quote(D, fn)
     for _, m in ipairs(D.mentions or {}) do fn(m, m.ch, m.quote_off or m.off) end
     for ch, list in pairs(type(D.ai) == "table" and D.ai.unresolved or {}) do
-        for _, u in ipairs(list) do fn(u, ch, u.off) end
+        for _, u in ipairs(list) do fn(u, ch, u.quote_off or u.off) end
     end
 end
 
@@ -152,31 +153,84 @@ function syncbox.same(a, b)
     return syncbox.write(some(a) or {}) == syncbox.write(some(b) or {})
 end
 
+local function evened(text) return (text:gsub("\194\160", " "):gsub("[ \t-\r]+", " ")) end
+
+-- The passage of n letters that ends at stop, or nil. Scans of earlier versions end it a
+-- little late, after a quotation mark or a space.
+local function ends_at(text, stop, n, is_it)
+    local near = evened(text:sub(math.max(1, stop - 3 * n - 40), stop))
+    for late = 0, 8 do
+        local quote = near:sub(-n - late, -1 - late)
+        if #quote == n and is_it(quote) then return quote end
+    end
+end
+
+-- The passage of n letters that names name after all, there where the name ends at stop or
+-- further on in text, and where it ends itself. Scans up to 2.6.0 did not always keep that.
+local function goes_on(text, stop, n, name, is_it)
+    local from = 1
+    while stop do
+        for at = math.max(from, stop - n - 40), stop do
+            if not text:sub(at - 1, at - 1):find("^%w") or text:byte(at) >= 192 then
+                local quote, ends = "", at - 1
+                while #quote < n and ends < #text do
+                    ends = ends + n - #quote
+                    quote = evened(text:sub(at, ends))
+                end
+                if #quote == n and is_it(quote) then return quote, ends end
+            end
+        end
+        from = stop + 1
+        stop = type(name) == "string" and name ~= "" and select(2, text:find(name, from, true))
+    end
+end
+
 -- Puts the passages back from the book on this device. text(ch): chapter ch. One
--- that is not found stays marked, for a device that has it.
-function syncbox.unpack_book(D, text, check)
+-- that is not found stays marked, for a device that has it. rest: as in deps, below.
+function syncbox.unpack_book(D, text, check, rest)
     local texts = {}
     each_quote(D, function(m, ch, stop)
         local is = m.quote_is
         if type(is) ~= "table" or type(is[1]) ~= "number" or type(stop) ~= "number" then return end
+        if rest then rest() end
         if texts[ch] == nil then texts[ch] = text(ch) or "" end
-        local n = is[1]
-        local near = texts[ch]:sub(math.max(1, stop - 3 * n - 40), stop):gsub("\194\160", " "):gsub("[ \t-\r]+", " ")
-        -- Scans of earlier versions end it a little late, after a quotation mark or a space.
-        for late = 0, 8 do
-            local quote = near:sub(-n - late, -1 - late)
-            if #quote == n and check(quote) == is[2] then
-                m.quote, m.quote_is = quote, nil
-                break
-            end
-        end
+        local n, is_it = is[1], function(quote) return check(quote) == is[2] end
+        local quote, ends = ends_at(texts[ch], stop, n, is_it), nil
+        if not quote and not m.quote_off then quote, ends = goes_on(texts[ch], stop, n, m.text or m.name, is_it) end
+        if not quote then return end
+        m.quote, m.quote_is = quote, nil
+        if ends and ends > stop then m.quote_off = ends end
     end)
     return D
 end
 
+-- Notes where the passages end that go on after the name, or are further on in the
+-- chapter: until then they are not to be shown. Returns how many were not noted yet.
+function syncbox.note_ends(D, text, rest)
+    local texts, n = {}, 0
+    each_quote(D, function(m, ch, stop)
+        if type(m.quote) ~= "string" or m.quote == "" or m.quote_off or type(stop) ~= "number" then return end
+        if rest then rest() end
+        if texts[ch] == nil then texts[ch] = text(ch) or "" end
+        local function is_it(quote) return quote == m.quote end
+        if ends_at(texts[ch], stop, #m.quote, is_it) then return end
+        local quote, ends = goes_on(texts[ch], stop, #m.quote, m.text or m.name, is_it)
+        if quote and ends > stop then m.quote_off, n = ends, n + 1 end
+    end)
+    return n
+end
+
+-- How many passages of D are only marked.
+function syncbox.missing(D)
+    local n = 0
+    each_quote(D, function(m) if m.quote_is then n = n + 1 end end)
+    return n
+end
+
 -- Keys and boxes ---------------------------------------------------------------------
 
--- deps: hmac(key, message) -> 32 bytes, zip(s), unzip(s, length), random(n)
+-- deps: hmac(key, message) -> 32 bytes, zip(s), unzip(s, length), random(n); rest(), if
+-- there, is called often during long work
 function syncbox.keys(code, deps)
     local u = deps.hmac(code, "whereabouts sync 1\0\0\0\1")
     local sum = { u:byte(1, 32) }
@@ -197,6 +251,7 @@ function syncbox.item(keys, id, deps) return syncbox.hex(deps.hmac(keys.name, id
 local function scramble(key, nonce, s, deps)
     local out = {}
     for at = 1, #s, 32 do
+        if deps.rest then deps.rest() end
         local pad, piece = deps.hmac(key, nonce .. ("%012d"):format(at)), s:sub(at, at + 31)
         local bytes = { piece:byte(1, #piece) }
         for i = 1, #bytes do bytes[i] = bit.bxor(bytes[i], pad:byte(i)) end

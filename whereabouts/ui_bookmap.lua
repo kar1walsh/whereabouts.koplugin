@@ -15,6 +15,7 @@ local bookdata = require("whereabouts/bookdata")
 local bookmap = require("whereabouts/bookmap")
 local bookpics = require("whereabouts/bookpics")
 local maplabels = require("whereabouts/maplabels")
+local ui_poster = require("whereabouts/ui_poster")
 local viewmodel = require("whereabouts/viewmodel")
 
 local function info(text)
@@ -352,10 +353,8 @@ return {
                 if bb.free then bb:free() end
                 return self:showBookPicture(pics, i + 1)
             end
-            local ImageViewer = require("ui/widget/imageviewer")
-            local viewer = ImageViewer:new{
+            local viewer = ui_poster.viewer{
                 image = bb,
-                fullscreen = true,
                 with_title_bar = true,
                 title_text = T(_("Picture %1 of %2"), i, #pics),
                 caption = pic.alt,

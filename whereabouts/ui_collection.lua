@@ -20,6 +20,7 @@ local bookdata = require("whereabouts/bookdata")
 local bookstore = require("whereabouts/bookstore")
 local collection = require("whereabouts/collection")
 local listing = require("whereabouts/listing")
+local scanfile = require("whereabouts/scanfile")
 local symbols = require("whereabouts/symbols")
 local syncbox = require("whereabouts/syncbox")
 local viewmodel = require("whereabouts/viewmodel")
@@ -101,7 +102,7 @@ function M.install(Whereabouts)
         if not self:putPlaces(books, id, title, D, pos, n) then return end
         file:saveSetting("books", books)
         file:flush()
-        self:syncPlacesChanged()
+        self:syncPlacesChanged(id)
     end
 
     -- Books scanned before there was an atlas, or not opened since. They stay closed: how
@@ -115,8 +116,8 @@ function M.install(Whereabouts)
         for _i, item in ipairs(require("readhistory").hist) do
             local file = item.file
             if file ~= open and not seen[file] and not checked[file] then
-                local dir = DocSettings:getSidecarDir(file)
-                for _j, name in ipairs({ "/whereabouts.lua", "/historymap.lua" }) do
+                local dir = scanfile.find(file)
+                for _j, name in ipairs(dir and { "/whereabouts.lua", "/historymap.lua" } or {}) do
                     if lfs.attributes(dir .. name, "mode") == "file" then
                         out[#out + 1] = { file = file, scan = dir .. name }
                         break
@@ -150,7 +151,7 @@ function M.install(Whereabouts)
         if self:putPlaces(books, id, title, D, finished and { ch = n, off = END } or old.pos, n) then
             file:saveSetting("books", books)
             file:flush()
-            self:syncPlacesChanged()
+            self:syncPlacesChanged(id)
         end
         if not finished then return end
         local seen = self.settings:readSetting("atlas_seen") or {}
@@ -161,8 +162,7 @@ function M.install(Whereabouts)
 
     -- Whether the open book was scanned and is not in the atlas.
     function Whereabouts:missingFromAtlas()
-        local _dir, scan = self:bookFile()
-        if not scan or lfs.attributes(scan, "mode") ~= "file" then return false end
+        if not scanfile.find(self.ui.document.file) then return false end
         return self:collectedBooks()[self:bookId() or self.ui.document.file] == nil
     end
 
@@ -204,7 +204,7 @@ function M.install(Whereabouts)
     function Whereabouts:atlasPins()
         local ok, err = pcall(self.collectPlaces, self)
         if not ok then logger.warn("Whereabouts: places not collected:", err) end
-        local books = self:collectedBooks()
+        local books = self:atlasBooks()
         local pins, from, n = {}, {}, 0
         for _i, pin in ipairs(collection.pins(books)) do
             if pin.place.lat and pin.place.lon then
@@ -225,10 +225,14 @@ function M.install(Whereabouts)
     function Whereabouts:openCollection()
         if not self:getPack() then return end
         self:oldScansNow()
+        local ok, err = pcall(self.findBooks, self)
+        if not ok then logger.warn("Whereabouts: books not looked for:", err) end
         local pins, n = self:atlasPins()
         if #pins == 0 then
             UIManager:show(InfoMessage:new{
-                text = _("Your atlas is empty. The cities, towns and countries of your scanned books come here as you read them."),
+                text = next(self:collectedBooks()) and not next(self:atlasBooks())
+                    and _("None of the books in your atlas is on this device.")
+                    or _("Your atlas is empty. The cities, towns and countries of your scanned books come here as you read them."),
             })
             return
         end

@@ -372,7 +372,7 @@ local function take_unresolved(D, norm)
         local keep = {}
         for _, u in ipairs(list) do
             if same_name(u.norm, norm) then
-                taken[#taken + 1] = { ch = ch, off = u.off, name = u.name, quote = u.quote }
+                taken[#taken + 1] = { ch = ch, off = u.off, name = u.name, quote = u.quote, quote_off = u.quote_off }
             else
                 keep[#keep + 1] = u
             end
@@ -453,7 +453,7 @@ function bookdata.confirm_name(D, norm, key)
     end
     for _, u in ipairs(take_unresolved(D, norm)) do
         bookdata.add_mention(D, { key = key, text = u.name, norm = norm, ch = u.ch, off = u.off,
-            source = "manual", quote = u.quote })
+            source = "manual", quote = u.quote, quote_off = u.quote_off })
     end
     if old and old ~= key then keys[old] = true end
     settle_name(D, norm, keys)
