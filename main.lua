@@ -117,22 +117,24 @@ function Whereabouts:menuItems()
     end
     return {
         entry(_("Open Map"), function() self:onWhereaboutsOpen() end),
-        entry(_("List of Places"), function() self:onWhereaboutsList() end),
         scan("book"),
         { text = _("More Scans"), sub_item_table = { scan("offline"), scan("chapter"), scan("offline_chapter") } },
         {
             text = _("Spoiler Guard"),
-            help_text = _("Hides places you haven't reached yet. Set for each book."),
+            help_text = _("Hides places you haven't reached yet. On for fiction and off for history, until you change it for a book."),
             checked_func = function() return self:guardOn() end,
             callback = function() self:setGuard(not self:guardOn()) end,
         },
         {
             text = _("This Book"),
             sub_item_table = {
+                entry(_("List of Places"), function() self:onWhereaboutsList() end),
+                self:genreMenu(),
                 entry(_("Book's Maps"), function() self:guarded("bookMapsDialog") end),
                 { text = _("Where It's Set"), sub_item_table = self:kindMenu() },
             },
         },
+        entry(_("My Atlas"), function() self:guarded("openCollection") end),
         { text = _("Settings"), sub_item_table = self:settingsMenu() },
         {
             text = _("About"),
@@ -185,11 +187,14 @@ local function is_single_token(norm)
     return not norm:find(" ", 1, true)
 end
 
--- The spoiler guard is each book's own choice. A book without one follows the
--- setting earlier versions had for all books; without that it is off.
+-- The spoiler guard is each book's own choice. Without one it is on for fiction and off
+-- for history. A book of neither follows the setting earlier versions had for all books;
+-- without that it is off.
 function Whereabouts:guardOn()
     local own = self:getBook().guard
     if type(own) == "boolean" then return own end
+    local genre = bookdata.genre(self:getBook())
+    if genre then return genre == "fiction" end
     return self.settings:isTrue("spoiler_guard")
 end
 
@@ -278,7 +283,21 @@ function Whereabouts:getPack(quiet)
     -- Given names: ignored for single-word page matches only (scans).
     self.given_names = L.given
     self.matcher = matcher.new(self:matcherOpts(P, self.gaz))
+    self:repairBook()
     return P
+end
+
+-- Puts right what an earlier version's scan left out of this book (ai_apply.repair),
+-- or of the data of another one.
+function Whereabouts:repairBook(other)
+    local D = other or self:getBook()
+    if type(D.ai) ~= "table" or self.ai and not other then return end
+    local ok, changed = pcall(function()
+        return require("whereabouts/ai_apply").repair(D, {
+            lookup = function(n) return self.gaz:lookup(n) end, fold = self.pack.fold.fold })
+    end)
+    if not ok then logger.warn("Whereabouts: book not repaired:", changed)
+    elseif changed and not other then self.book_dirty = true end
 end
 
 -- The built-in ignore words and given names with the reader's additions and
@@ -385,6 +404,7 @@ function Whereabouts:saveBook()
     self.book_settings:saveSetting("data", self.book)
     self.book_settings:flush()
     self.book_dirty = false
+    self:syncChanged()
 end
 
 -- Reading position for the spoiler guard, and whether it is real. When it
@@ -417,11 +437,23 @@ end
 function Whereabouts:onCloseDocument()
     self:aiStop(self.ai) -- cancels its request; a late reply is thrown away
     self:saveBook()
+    -- Only when the map was used, or a scanned book is not in My Atlas yet: nothing else
+    -- is loaded just for this while closing.
+    local new, missing = pcall(self.missingFromAtlas, self)
+    if self.pack and self.book or new and missing then
+        local ok, err = pcall(self.collectPlaces, self)
+        if not ok then logger.warn("Whereabouts: places not collected:", err) end
+    end
+    if self.book and self:syncOn() then
+        self:guarded("syncBook", false, true)
+        self:guarded("syncPlaces")
+    end
     self:mapStop() -- what is downloaded is kept
     self:dropPicture()
     bookmap.skip = {}
     self:closePack()
     self.book, self.book_settings, self.book_dirty, self.chap = nil, nil, nil, nil
+    self.sync_item = nil
 end
 
 -- Map ----------------------------------------------------------------------------
@@ -450,8 +482,9 @@ function Whereabouts:mapScale()
 end
 
 -- center nil: the map fits its pins. Only Show on Map passes a centre.
--- opts: views, focus, home, fit_zoom, on_hold (see MapWidget) and view (becomes
--- self.view, with the widget added). Returns the widget, or nil when it could not open.
+-- opts: views, focus, home, fit_zoom, on_hold (see MapWidget), view (becomes self.view,
+-- with the widget added) and, for a map that is not the book's (My Atlas), on_list and
+-- on_card(pin): what the list button and a tap on a place do. Returns the widget, or nil when it could not open.
 function Whereabouts:showMap(pins, center, zoom, title, opts)
     opts = opts or {}
     local MapWidget = require("whereabouts/mapwidget")
@@ -470,10 +503,11 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             first = opts.first,
             fit_zoom = opts.fit_zoom or nil,
             on_hold = opts.on_hold,
-            on_list = function() self:guarded("openList") end,
+            on_list = opts.on_list or function() self:guarded("openList") end,
+            list_always = opts.on_list ~= nil,
             on_maps = opts.on_maps,
-            hide_pins = self.pins_hidden or false,
-            on_pins_toggle = function(hidden) self.pins_hidden = hidden end,
+            hide_pins = not opts.on_card and self.pins_hidden or false,
+            on_pins_toggle = not opts.on_card and function(hidden) self.pins_hidden = hidden end or nil,
             fade_switch = self:fadeSwitch(),
             fade_map = self.settings:isTrue("fade_map"),
             on_fade_toggle = function(faded)
@@ -482,8 +516,11 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             end,
             bold_labels = self.settings:isTrue("bold_names"),
             scale = self:mapScale(),
+            book_countries = opts.book_countries,
             on_pin_tap = function(pin, others)
-                if others then self:choosePin(pin, others) else self:showPlaceCard(pin) end
+                if others then self:choosePin(pin, others, opts.on_card)
+                elseif opts.on_card then opts.on_card(pin)
+                else self:showPlaceCard(pin) end
             end,
             on_close = function()
                 if self.view and self.view.widget == widget then self.view = nil end
@@ -502,7 +539,8 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
 end
 
 -- A tap on pins too close together to tell apart: asks which one is meant.
-function Whereabouts:choosePin(pin, others)
+-- on_card(pin): what to do then (nil: its card).
+function Whereabouts:choosePin(pin, others, on_card)
     local dialog
     local buttons = {}
     for i, p in ipairs({ pin, unpack(others) }) do
@@ -512,7 +550,7 @@ function Whereabouts:choosePin(pin, others)
             align = "left",
             callback = function()
                 UIManager:close(dialog)
-                self:showPlaceCard(p)
+                if on_card then on_card(p) else self:showPlaceCard(p) end
             end,
         } }
     end
@@ -575,6 +613,7 @@ function Whereabouts:openMap(scope, target, map_id, empty)
     local center = model.target and { lon = model.target.place.lon, lat = model.target.place.lat }
     local widget = self:showMap(model.pins, center, center and LOOKUP_ZOOM, model.title, {
         views = model.views, focus = model.focus, home = model.home, fit_zoom = model.fit_zoom,
+        book_countries = model.countries,
         first = model.target and model.target.place.key or nil,
         -- A place added by holding goes at a real position: not on the book's map.
         on_hold = not picture and function(lon, lat) self:guarded("addPlaceAt", lon, lat) end or nil,
@@ -589,7 +628,12 @@ function Whereabouts:openMap(scope, target, map_id, empty)
         info(_("No places yet. They will appear here as the scan goes on."))
         return
     end
-    if at.guard and bookdata.list_changed(D, "ai", at.chapters) then
+    if view.map == bookmap.first(D) and viewmodel.book_map(D, viewmodel.on_map(at))[1] then
+        -- The reader's own choice of map: no message to tap away.
+        widget:say({ text = _("No places on this map so far") })
+    elseif viewmodel.book_map(D, at)[1] and not viewmodel.book_map(D, viewmodel.on_map(at))[1] then
+        info(_("All the places so far are hidden from the map. Show them again from the List of Places."))
+    elseif at.guard and bookdata.list_changed(D, "ai", at.chapters) then
         info(_("The chapters have changed since the scan, so Spoiler Guard hides its places. Scan the book again."))
     elseif not self:chapters():supported() then
         info(_("No places yet. Select a name in the text and choose Show on Map."))
@@ -712,7 +756,12 @@ function Whereabouts:targetPin(D, view, pins)
     return self:addSymbols(D, { pin })[1]
 end
 
-function Whereabouts:bookModel(D, view)
+function Whereabouts:bookModel(D, shown_view)
+    -- The view itself, but without the places hidden from the map.
+    local view = setmetatable({}, { __index = function(_t, k)
+        if k == "at" then return viewmodel.on_map(shown_view.at) end
+        return shown_view[k]
+    end, __newindex = shown_view })
     -- Only the places the map in use can show, where it shows them.
     local pins = bookmap.pins(D, self:addSymbols(D, viewmodel.book_map(D, view.at)), view.map)
     local target = self:targetPin(D, view, pins)
@@ -720,12 +769,17 @@ function Whereabouts:bookModel(D, view)
     if #pins == 0 and not target then
         return { pins = pins, title = _("Book map"), views = false, focus = false, home = false, fit_zoom = false }
     end
+    -- What the book calls the countries, for the map's own names of them ("Siam").
+    local countries = {}
+    for _, pin in ipairs(pins) do
+        if pin.symbol == "country" and pin.place.country then countries[pin.place.country] = pin.label end
+    end
     local chapter = viewmodel.chapter_mentions(D, view.at)
     local in_chapter = viewmodel.pins_of(pins, chapter)
     -- Where the chapter is set. A place named in passing may be a world away:
     -- it gets its pin, but the map does not open on it.
-    local main, clear = viewmodel.main_area(in_chapter, chapter)
-    local story = clear and main or in_chapter
+    local main, clear, centre = viewmodel.main_area(in_chapter, chapter)
+    local story = viewmodel.with_near(clear and main or in_chapter, pins, centre)
     local page = viewmodel.page_mentions(D, view.at, view.page)
     -- A page that names no place, or only one far from the story, also gets the
     -- last place of the story named before it, and the map opens on that.
@@ -804,6 +858,7 @@ function Whereabouts:bookModel(D, view)
         pins = shown[scope],
         title = target and target.place.name or "",
         note = note,
+        countries = countries,
         views = views,
         focus = focus or false,
         home = target and target.place or home or false,
@@ -844,7 +899,8 @@ function Whereabouts:refreshView(refit)
         -- and one whose page or chapter has none left to the next view.
         if not view.widget.views and #model.pins > 0 or view.scope ~= scope then refit = true end
         view.widget:update{ pins = model.pins, title = model.title, views = model.views,
-            focus = model.focus, home = model.home, fit_zoom = model.fit_zoom, refit = refit }
+            focus = model.focus, home = model.home, fit_zoom = model.fit_zoom, refit = refit,
+            book_countries = model.countries }
         return model
     end
 end
@@ -1122,5 +1178,8 @@ require("whereabouts/ui_progress").install(Whereabouts)
 require("whereabouts/ui_scans").install(Whereabouts)
 require("whereabouts/ui_bookmap").install(Whereabouts)
 require("whereabouts/ui_sleep").install(Whereabouts)
+require("whereabouts/ui_poster").install(Whereabouts)
+require("whereabouts/ui_collection").install(Whereabouts)
+require("whereabouts/ui_sync").install(Whereabouts)
 
 return Whereabouts

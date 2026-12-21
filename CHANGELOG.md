@@ -1,5 +1,35 @@
 # Changelog
 
+## 2.6.0
+
+**Coordinates: the same maps on all your devices**
+- Scan a book on one device and its map comes to your others. Choose **Settings → Coordinates (Sync Devices) → Get Coordinates**, and type the code on the other device. It is off until you do this, and needs no account.
+- It syncs by itself when Wi-Fi is already on, or at once with **Sync Coordinates**. If a map was changed on two devices, you choose which to keep.
+- What is sent is locked with your code before it leaves the device. The book's text, the quotes and your Gemini key are never sent. See the README for exactly what is sent and where.
+
+**My Atlas**
+- A world map of the countries, capitals, cities and towns from all your scanned books, as far as you've read them. Its list has a filter for each kind. Books you scanned and finished before this version are added too.
+
+**Sleep screen**
+- The book's map now moves with the story and shows the part of the world your chapter is in, with a line from the book. Turn off **Zoom In on the Story** for the whole book's map, as before.
+- It can show My Atlas instead: another place each time, with a quote from the book it is in.
+- **Endpaper Map**: when you finish a scanned book, a map of all its places comes up once and is saved as a picture.
+- On Android and PocketBook, which draw their own sleep screen, only the Endpaper Map is offered.
+
+**Places**
+- **Hide from Map**, under Edit, keeps a place off the map. It stays in the List of Places, marked (Hidden).
+- The map always uses the book's own name for a place. Its card shows today's name.
+- Places a scan passed over in some chapters are filled in, also for books you've already scanned.
+- A place named on your page now counts for that page, even when its sentence ends on the next one.
+
+**Books**
+- A scan works out whether a book is history or fiction. **Spoiler Guard** is now on for fiction and off for history, until you change it for a book. Books you've already scanned keep what they had.
+- Hold a map in the **Maps** list to make it the one a book opens on.
+
+**Menu and fixes**
+- The menu and Settings are in a simpler order. Scale is now called **Map Scale**.
+- A book's saved file left empty by a power cut no longer stops new places from being saved.
+
 ## 2.5.0
 
 **Map Sleep Screen**
