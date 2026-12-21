@@ -38,7 +38,60 @@ local function id_of(path)
     return ok and id or util.partialMD5(path) or path
 end
 
+local FINISHED = 0.99 -- as in ui_collection
+local END = 1e9 -- as in ui_collection: the place in a book that was finished
+local progress = {} -- [sidecar file] = { its time, whether the book is finished }
+
+-- Whether KOReader has the book at path as finished: marked so, or read to the end.
+local function marked_finished(path)
+    local ok, done = pcall(function()
+        local sidecar = DocSettings:findSidecarFile(path)
+        if not sidecar then return false end
+        local time = lfs.attributes(sidecar, "modification")
+        local known = progress[sidecar]
+        if known and time and known[1] == time then return known[2] end
+        local about = DocSettings.openSettingsFile(sidecar)
+        local yes = (about:readSetting("summary") or {}).status == "complete"
+            or (about:readSetting("percent_finished") or 0) >= FINISHED
+        progress[sidecar] = { time, yes }
+        return yes
+    end)
+    return ok and done
+end
+
 function M.install(Whereabouts)
+
+    -- Whether My Atlas leaves out the books the reader has not finished.
+    function Whereabouts:atlasFinished() return self.settings:isTrue("atlas_finished") end
+
+    -- Those of books that are finished: KOReader says so, or the reader has come to the
+    -- last chapter, here or on another device.
+    function Whereabouts:finishedBooks(books)
+        local paths, out = {}, {}
+        local _file, files = open_file()
+        for path, known in pairs(files) do
+            if type(known) == "table" and known[1] then
+                paths[known[1]] = paths[known[1]] or {}
+                table.insert(paths[known[1]], path)
+            end
+        end
+        local ui = self.ui
+        local open = ui and ui.document and ui.document.file
+        local open_id = open and (self:bookId() or open)
+        for id, b in pairs(books) do
+            local pos, n = b.pos or {}, b.chapters or 0
+            local done = (pos.off or 0) >= END or n > 1 and (pos.ch or 0) >= n
+            if not done and id == open_id then
+                pcall(function()
+                    done = ui:getCurrentPage() / ui.document:getPageCount() >= FINISHED
+                        or (ui.doc_settings:readSetting("summary") or {}).status == "complete"
+                end)
+            end
+            for _i, path in ipairs(not done and (paths[id] or { id }) or {}) do done = done or marked_finished(path) end
+            if done then out[id] = b end
+        end
+        return out
+    end
 
     -- Every book of the reader's, here or not.
     function Whereabouts:atlasAll() return self.settings:isTrue("atlas_all") end
@@ -115,6 +168,7 @@ function M.install(Whereabouts)
     -- The books My Atlas is made of.
     function Whereabouts:atlasBooks()
         local books = self:collectedBooks()
+        if self:atlasFinished() then books = self:finishedBooks(books) end
         if self:atlasAll() then return books end
         local ok, here = pcall(self.booksHere, self)
         if not ok then

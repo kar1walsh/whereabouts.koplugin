@@ -27,6 +27,50 @@ return {
 
         function Whereabouts:checkModel() return self:geminiModel("check") end
 
+        -- What My Atlas shows. How it looks as a sleep screen is under Map Sleep Screen.
+        function Whereabouts:atlasMenu()
+            return {
+                {
+                    text = _("Places to Show"),
+                    help_text = _("The kinds of places My Atlas shows. The others are kept, and come back when you tick them again."),
+                    sub_item_table_func = function()
+                        local items = {}
+                        for i, v in ipairs({ { "town", _("Towns") }, { "city", _("Cities") }, { "capital", _("Capitals") }, { "country", _("Countries") } }) do
+                            items[i] = {
+                                text = v[2],
+                                checked_func = function() return self:atlasShows(v[1]) end,
+                                callback = function()
+                                    local hidden = self.settings:readSetting("atlas_hidden") or {}
+                                    hidden[v[1]] = not hidden[v[1]] or nil
+                                    self.settings:saveSetting("atlas_hidden", hidden)
+                                    self.settings:flush()
+                                end,
+                            }
+                        end
+                        return items
+                    end,
+                },
+                {
+                    text = _("Finished Books Only"),
+                    help_text = _("My Atlas leaves out the books you are still reading. A book counts as finished when you reach its last chapter, or mark it as finished in KOReader."),
+                    checked_func = function() return self:atlasFinished() end,
+                    callback = function()
+                        self.settings:saveSetting("atlas_finished", not self:atlasFinished())
+                        self.settings:flush()
+                    end,
+                },
+                {
+                    text = _("Keep Deleted Books in My Atlas"),
+                    help_text = _("My Atlas is made of the books on this device. With this on, it also shows books you deleted and books that are only on your other devices."),
+                    checked_func = function() return self:atlasAll() end,
+                    callback = function()
+                        self.settings:saveSetting("atlas_all", not self:atlasAll())
+                        self.settings:flush()
+                    end,
+                },
+            }
+        end
+
         -- The sub_item_table of the Settings menu entry.
         function Whereabouts:settingsMenu()
             local items = {
@@ -64,15 +108,7 @@ return {
                 -- Where the device draws its own sleep screen, only the map at the end of a book.
                 self:sleepScreenHere() and { text = _("Map Sleep Screen"), sub_item_table_func = function() return self:sleepMenu() end }
                     or self:endMapItem(),
-                {
-                    text = _("Keep Deleted Books in My Atlas"),
-                    help_text = _("My Atlas is made of the books on this device. With this on, it also shows books you deleted and books that are only on your other devices."),
-                    checked_func = function() return self:atlasAll() end,
-                    callback = function()
-                        self.settings:saveSetting("atlas_all", not self:atlasAll())
-                        self.settings:flush()
-                    end,
-                },
+                { text = _("Atlas Settings"), sub_item_table_func = function() return self:atlasMenu() end },
                 {
                     text = _("Map Scale"),
                     help_text = _("Kilometres and miles in the corner of the world map. A book's own maps have none."),

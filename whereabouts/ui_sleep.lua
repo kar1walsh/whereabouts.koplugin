@@ -477,7 +477,7 @@ function M.install(Whereabouts)
         local ok, bb = pcall(function()
             if there then return wb:sleepPicture() end
             -- The book is gone: only My Atlas has something to show.
-            if wb:sleepMap() ~= "atlas" or not next(wb:atlasBooks()) then return nil end
+            if wb:sleepMap() ~= "atlas" or #wb:atlasPins() == 0 then return nil end
             local w, h = Device.screen:getWidth(), Device.screen:getHeight()
             if w > h then w, h = h, w end
             local map, _latest, caption = wb:stillMap(w, h)

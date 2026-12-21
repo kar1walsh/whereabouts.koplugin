@@ -200,6 +200,16 @@ function M.install(Whereabouts)
         UIManager:close(wait)
     end
 
+    -- Whether My Atlas shows places of this kind (one of listing.KINDS): yes, until turned off.
+    function Whereabouts:atlasShows(kind)
+        return not (self.settings:readSetting("atlas_hidden") or {})[kind]
+    end
+
+    -- Whether Atlas Settings leave anything out.
+    function Whereabouts:atlasNarrowed()
+        return self:atlasFinished() or next(self.settings:readSetting("atlas_hidden") or {}) ~= nil
+    end
+
     -- The pins of the atlas, with the open book's places, and how many books they are from.
     function Whereabouts:atlasPins()
         local ok, err = pcall(self.collectPlaces, self)
@@ -207,7 +217,7 @@ function M.install(Whereabouts)
         local books = self:atlasBooks()
         local pins, from, n = {}, {}, 0
         for _i, pin in ipairs(collection.pins(books)) do
-            if pin.place.lat and pin.place.lon then
+            if pin.place.lat and pin.place.lon and self:atlasShows(pin.symbol) then
                 pins[#pins + 1] = pin
                 for _j, b in ipairs(pin.books) do
                     if not from[b.id] then from[b.id], n = true, n + 1 end
@@ -230,7 +240,9 @@ function M.install(Whereabouts)
         local pins, n = self:atlasPins()
         if #pins == 0 then
             UIManager:show(InfoMessage:new{
-                text = next(self:collectedBooks()) and not next(self:atlasBooks())
+                text = self:atlasNarrowed() and next(self:collectedBooks())
+                    and _("There is nothing to show with what you chose in Settings > Atlas Settings.")
+                    or next(self:collectedBooks()) and not next(self:atlasBooks())
                     and _("None of the books in your atlas is on this device.")
                     or _("Your atlas is empty. The cities, towns and countries of your scanned books come here as you read them."),
             })
@@ -272,10 +284,13 @@ function M.install(Whereabouts)
         end
         -- What the list shows of them, by its order and the reader's choice of kind.
         local fields
+        local kinds = {}
+        for _i, kind in ipairs(listing.KINDS) do if self:atlasShows(kind) then kinds[#kinds + 1] = kind end end
+        if self.atlas_kind and not self:atlasShows(self.atlas_kind) then self.atlas_kind = nil end
         function fields(by_kind)
             local rows, n = listing.atlas(pins, fold, by_kind, self.atlas_kind)
             local scopes = {}
-            for i, kind in ipairs({ false, unpack(listing.KINDS) }) do
+            for i, kind in ipairs({ false, unpack(kinds) }) do
                 scopes[i] = { text = kind and HEADINGS[kind] or _("All"), current = (self.atlas_kind or false) == kind,
                     callback = function()
                         self.atlas_kind = kind or nil
