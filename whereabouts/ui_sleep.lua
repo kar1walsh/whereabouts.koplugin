@@ -2,8 +2,9 @@
 --
 -- When the reader turns it on, the sleep screen is the book's map: its places up
 -- to the page being read, always as Spoiler Guard would show them, with a strip
--- below of the cover, the title, the chapter and how far the reader is. A book
--- with no places gets a plain map. Nothing is sent anywhere.
+-- below of the cover, the title, the chapter, a line of the book and how far the
+-- reader is. The map is close up on where the story is, unless the reader wants all
+-- of it, or My Atlas. A book with no places gets a plain map. Nothing is sent anywhere.
 --
 -- KOReader has no way for a plugin to add a kind of sleep screen, so this wraps
 -- Screensaver:setup. When the setting is on and a book is open, it hands
@@ -15,10 +16,15 @@ local Device = require("device")
 local logger = require("logger")
 local T = require("ffi/util").template
 local _ = require("gettext")
+local N_ = _.ngettext
 
+local bookdata = require("whereabouts/bookdata")
 local bookmap = require("whereabouts/bookmap")
+local collection = require("whereabouts/collection")
+local viewmodel = require("whereabouts/viewmodel")
 
-local STRIP = 0.15 -- share of the screen's height for the cover, title, chapter and progress
+local SOLID = 0.85 -- how much of the map the box on it hides
+local STRIP, QUOTED = 0.15, 0.21 -- (with a line of the book) share of the screen's height for the cover, title, chapter and progress
 
 local M = {}
 
@@ -37,34 +43,267 @@ function M.install(Whereabouts)
         return self.settings:isTrue("sleep_screen")
     end
 
+    -- "book" (the default) or "atlas".
+    function Whereabouts:sleepMap()
+        return self.settings:readSetting("sleep_map") == "atlas" and "atlas" or "book"
+    end
+
+    -- Whether the book's map is shown close up, on where the story is: yes, until turned off.
+    function Whereabouts:sleepCloseUp()
+        return self.settings:readSetting("sleep_close_up") ~= false
+    end
+
+    -- Whether My Atlas goes to another of its places at each sleep: yes, until turned off.
+    function Whereabouts:sleepRotate()
+        return self.settings:readSetting("sleep_rotate") ~= false
+    end
+
+    -- Whether that place comes with a line of a book that names it: yes, until turned off.
+    function Whereabouts:sleepQuotes()
+        return self.settings:readSetting("sleep_quotes") ~= false
+    end
+
+    -- Whether the map of the whole book comes up when the reader finishes it.
+    function Whereabouts:endMapOn()
+        return self.settings:readSetting("end_map") ~= false
+    end
+
+    -- Whether KOReader draws the sleep screen here. On Android and PocketBook the device
+    -- shows its own, which no plugin can change.
+    function Whereabouts:sleepScreenHere()
+        return not Device.supportsScreensaver or Device:supportsScreensaver() == true
+    end
+
+    function Whereabouts:endMapItem()
+        return {
+            text = _("Endpaper Map (Hold for Info)"),
+            help_text = _("Like the maps printed inside the covers of a book. When you finish a scanned book, a map of all its places comes up, once for each book, and is saved as a picture on this device, in koreader/whereabouts_maps.\n\nIt works with the sleep screen on or off."),
+            checked_func = function() return self:endMapOn() end,
+            callback = function()
+                self.settings:saveSetting("end_map", not self:endMapOn())
+                self.settings:flush()
+            end,
+        }
+    end
+
+    -- Settings > Map Sleep Screen.
+    function Whereabouts:sleepMenu()
+        local function set(name, value)
+            self.settings:saveSetting(name, value)
+            self.settings:flush()
+        end
+        local function map(id, text)
+            return {
+                text = text,
+                radio = true,
+                enabled_func = function() return self:sleepScreenOn() end,
+                checked_func = function() return self:sleepMap() == id end,
+                callback = function() set("sleep_map", id) end,
+            }
+        end
+        local atlas = map("atlas", _("Show My Atlas"))
+        atlas.separator = true
+        return {
+            {
+                text = _("Use the Map as Sleep Screen"),
+                help_text = _("When the device sleeps, show a map, with the cover, the chapter, a line from the book and how far you are. It never shows anything past your page, whatever Spoiler Guard says. A book with no places gets a plain map.\n\nOn a Kindle with ads, Amazon shows its own sleep screen instead."),
+                checked_func = function() return self:sleepScreenOn() end,
+                callback = function() set("sleep_screen", not self:sleepScreenOn()) end,
+                separator = true,
+            },
+            map("book", _("Show the Book's Map")),
+            atlas,
+            {
+                text = _("Zoom In on the Story"),
+                help_text = _("The book's map moves with the story: it shows the part of the world your chapter is in, and the latest place stands out. Off: all of the book's places so far."),
+                enabled_func = function() return self:sleepScreenOn() and self:sleepMap() == "book" end,
+                checked_func = function() return self:sleepCloseUp() end,
+                callback = function() set("sleep_close_up", not self:sleepCloseUp()) end,
+            },
+            {
+                text = _("Rotate Places in My Atlas"),
+                help_text = _("Each time the device sleeps, My Atlas goes to another of its places, close up, and says which of your books it is in. Off: the whole world with all of them."),
+                enabled_func = function() return self:sleepScreenOn() and self:sleepMap() == "atlas" end,
+                checked_func = function() return self:sleepRotate() end,
+                callback = function() set("sleep_rotate", not self:sleepRotate()) end,
+            },
+            {
+                text = _("Show Quotes in My Atlas"),
+                help_text = _("The place on the map comes with a quote from the book it is in. Off: only its name and the book. The quote from the book you are reading, at the bottom, always stays."),
+                enabled_func = function() return self:sleepScreenOn() and self:sleepMap() == "atlas" and self:sleepRotate() end,
+                checked_func = function() return self:sleepQuotes() end,
+                callback = function() set("sleep_quotes", not self:sleepQuotes()) end,
+                separator = true,
+            },
+            self:endMapItem(),
+        }
+    end
+
+    -- Draws opts (see MapWidget) as a picture of its own, w by h. Also returns its zoom.
+    function Whereabouts:mapPicture(w, h, opts)
+        opts.still = { w = w, h = h }
+        opts.source = opts.source or self.source
+        opts.bold_labels = self.settings:isTrue("bold_names")
+        opts.scale, opts.fade_switch = false, false
+        local map = require("whereabouts/mapwidget"):new(opts)
+        local bb, z = map.map_bb, map.z
+        map.map_bb = nil
+        map:free()
+        return bb, z
+    end
+
+    -- The book's map in scope ("book" or "chapter"): model, source, or nil for the world map.
+    function Whereabouts:stillModel(D, at, scope)
+        local view = { kind = "book", at = at, page = "", scope = scope }
+        view.map = self:pickMap(D, view)
+        local picture = view.map ~= bookmap.WORLD and self:pictureSource(D, view.map, true) or nil
+        if not picture then view.map = bookmap.WORLD end
+        return self:bookModel(D, view), picture, view.map
+    end
+
+    -- How close to come to places: a town is seen from nearer than a country.
+    local CLOSE = { country = 4, region = 5, water = 5 }
+    local function close_zoom(pins)
+        local z = 0
+        for _i, pin in ipairs(pins) do z = math.max(z, CLOSE[pin.symbol] or 6) end
+        return z
+    end
+
+    -- What to say about a place of the atlas: { name and country, a line of a book that
+    -- names it (or false), that book and how many more }. Without a line, or with
+    -- quotes turned off, the book that names it most.
+    function Whereabouts:atlasCaption(pin)
+        local country = pin.symbol ~= "country" and pin.place.country_name
+        local name = pin.label .. (country and country ~= "" and country ~= pin.label and ", " .. country or "")
+        local from = pin.books[1]
+        local quotes = self:sleepQuotes()
+        for _i, b in ipairs(pin.books) do
+            if quotes and b.quote then from = b break end
+        end
+        local more, title = #pin.books - 1, from.title or "?"
+        if more > 0 then title = T(N_("%2 and 1 more book", "%2 and %1 more books", more), more, title) end
+        return { name, quotes and from.quote or false, title }
+    end
+
+    -- The box on the map: caption is a text or what atlasCaption gives.
+    local function paint_caption(bb, caption, w, map_h, pad)
+        local Blitbuffer = require("ffi/blitbuffer")
+        local Font, TextWidget = require("ui/font"), require("ui/widget/textwidget")
+        local Screen, room = Device.screen, w - 4 * pad
+        if type(caption) == "string" then caption = { false, false, caption } end
+        local parts, cw, ch = {}, 0, 0
+        local function add(widget)
+            local size = widget:getSize()
+            parts[#parts + 1], cw, ch = { widget = widget, w = size.w, h = size.h }, math.max(cw, size.w), ch + size.h
+        end
+        if caption[1] then add(TextWidget:new{ text = caption[1], face = Font:getFace("cfont", 17), bold = true, max_width = room }) end
+        if caption[2] then
+            local face, text = Font:getFace("noto/NotoSans-Italic.ttf", 14), "“" .. caption[2] .. "”"
+            local one = TextWidget:new{ text = text, face = face }
+            if one:getSize().w <= room then add(one)
+            else
+                one:free()
+                add(require("ui/widget/textboxwidget"):new{ text = text, face = face, width = room, alignment = "center",
+                    line_height = 0.15 })
+            end
+        end
+        add(TextWidget:new{ text = caption[3], face = Font:getFace("cfont", 15), max_width = room })
+        local edge = Screen:scaleBySize(6)
+        local bw, bh = cw + 2 * pad, ch + 2 * edge
+        local bx, by = math.floor((w - bw) / 2), map_h - bh - pad
+        -- The map shows through a little: white is laid over it, not put in its place.
+        local card = Blitbuffer.new(bw, bh, bb:getType())
+        card:blitFrom(bb, 0, 0, bx, by, bw, bh)
+        card:paintRoundedRect(0, 0, bw, bh, Blitbuffer.COLOR_WHITE, edge)
+        bb:addblitFrom(card, bx, by, 0, 0, bw, bh, SOLID)
+        card:free()
+        bb:paintBorder(bx, by, bw, bh, Screen:scaleBySize(1), Blitbuffer.COLOR_BLACK, edge)
+        -- Text of more lines comes with a white ground of its own, so only its ink is put on.
+        local ink, y = Blitbuffer.new(bw, ch, Blitbuffer.TYPE_BB8), 0
+        ink:fill(Blitbuffer.COLOR_WHITE)
+        for _i, p in ipairs(parts) do
+            p.widget:paintTo(ink, math.floor((bw - p.w) / 2), y)
+            p.widget:free()
+            y = y + p.h
+        end
+        ink:invertRect(0, 0, bw, ch)
+        bb:colorblitFrom(ink, bx, by + edge, 0, 0, bw, ch, Blitbuffer.COLOR_BLACK)
+        ink:free()
+    end
+
+    -- Runs fn, which draws one of the book's maps. An open map keeps its own picture: a
+    -- book has one in use at a time, and another would free it.
+    function Whereabouts:keepPicture(fn, ...)
+        local open, held = self.view and self.view.widget, self.picture
+        self.picture_kept = open and held and open.source == held.source and held or nil
+        local out = { pcall(fn, self, ...) }
+        local kept = self.picture_kept
+        self.picture_kept = nil
+        if kept and self.picture ~= kept then
+            self:dropPicture()
+            self.picture = kept
+        end
+        if not out[1] then error(out[2], 0) end
+        return out[2], out[3], out[4]
+    end
+
     -- A picture of the map alone, w by h, or nil when there is no map to draw.
-    function Whereabouts:stillMap(w, h)
+    -- Also returns the place the story was in last, and what to say on the map.
+    function Whereabouts:stillMap(w, h) return self:keepPicture(self.drawStillMap, w, h) end
+
+    function Whereabouts:drawStillMap(w, h)
         if not self:getPack(true) then return nil end
         local D = self:getBook()
         local at = self:at()
         at.guard = true -- a sleep screen may be seen at any time: never past the page
-        -- Always the Book view, whatever Map Opens On says.
-        local view = { kind = "book", at = at, page = "", scope = "book" }
-        view.map = self:pickMap(D, view)
-        local picture = view.map ~= bookmap.WORLD and self:pictureSource(D, view.map, true) or nil
-        if not picture then view.map = bookmap.WORLD end
-        local model = self:bookModel(D, view)
-        local MapWidget = require("whereabouts/mapwidget")
-        local map = MapWidget:new{
-            still = { w = w, h = h },
-            source = picture or self.source,
-            wrap = not picture,
-            pins = model.pins,
-            focus = model.focus or nil,
-            fit_zoom = model.fit_zoom or nil,
-            bold_labels = self.settings:isTrue("bold_names"),
-            scale = false,
-            fade_switch = false,
-        }
-        local bb = map.map_bb
-        map.map_bb = nil
-        map:free()
-        return bb
+        -- Always these views, whatever Map Opens On says.
+        local now, picture, map = self:stillModel(D, at, "chapter")
+        local focus = now.focus or now.pins
+        local latest = now.home and now.home.key
+        if self:sleepMap() == "atlas" then
+            local pins, n = self:atlasPins()
+            if #pins > 0 and self:sleepRotate() then
+                local turn = (self.settings:readSetting("sleep_turn") or 0) + 1
+                self.settings:saveSetting("sleep_turn", turn)
+                self.settings:flush()
+                local pin = pins[collection.turn(turn, #pins)]
+                local key, focus = pin.place.key, { pin }
+                return self:mapPicture(w, h, { pins = pins, focus = focus, fit_zoom = close_zoom(focus),
+                    first = key, stand_out = key }), latest, self:atlasCaption(pin)
+            end
+            if #pins > 0 then
+                return self:mapPicture(w, h, { pins = pins }), latest, _("My Atlas") .. "  ·  " .. self:atlasSize(#pins, n)
+            end
+        end
+        if self:sleepCloseUp() and #focus > 0 then
+            -- The rest of the book's places are there too, where they are near.
+            local all = bookmap.pins(D, self:addSymbols(D, viewmodel.book_map(D, viewmodel.on_map(at))), map)
+            return self:mapPicture(w, h, { source = picture, wrap = not picture, pins = all, focus = focus,
+                fit_zoom = close_zoom(focus), close_up = 1, first = latest, stand_out = latest,
+                book_countries = now.countries }), latest
+        end
+        local model
+        model, picture = self:stillModel(D, at, "book")
+        return self:mapPicture(w, h, { source = picture, wrap = not picture, pins = model.pins, focus = model.focus or nil,
+            fit_zoom = model.fit_zoom or nil, book_countries = model.countries }), latest
+    end
+
+    -- A line of the book the reader has read, that names the place with key, or else
+    -- the last one that names any place. nil when the scan kept none.
+    function Whereabouts:latestQuote(key)
+        local at = self:at()
+        at.guard = true
+        local any
+        local list = viewmodel.visible(self:getBook(), viewmodel.on_map(at))
+        for i = #list, 1, -1 do
+            local m = list[i]
+            local ends = { ch = m.ch, off = m.quote_off or m.off }
+            if type(m.quote) == "string" and m.quote ~= "" and not bookdata.before(at.pos, ends) then
+                if m.key == key then return m.quote end
+                any = any or m.quote
+            end
+        end
+        return any
     end
 
     -- Which entry of the book's own table of contents the page is in, and how many
@@ -91,16 +330,21 @@ function M.install(Whereabouts)
         local Screen = Device.screen
         local w, h = Screen:getWidth(), Screen:getHeight()
         if w > h then w, h = h, w end -- KOReader turns the sleep screen upright
-        local strip_h = math.floor(h * STRIP)
-        local map_h = h - strip_h
-        local map = self:stillMap(w, map_h)
+        local function map_height(strip) return h - math.floor(h * strip) end
+        local quoted = self:getPack(true) and self:latestQuote()
+        -- Which line of the book it is depends on the place, so there is room for one if there is any.
+        local map_h = map_height(quoted and QUOTED or STRIP)
+        local strip_h = h - map_h
+        local map, latest, caption = self:stillMap(w, map_h)
         if not map then return nil end
+        local quote = quoted and self:latestQuote(latest)
         local bb = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)
         bb:fill(Blitbuffer.COLOR_WHITE)
         bb:blitFrom(map, 0, 0, 0, 0, w, map_h)
         map:free()
 
         local pad = Screen:scaleBySize(12)
+        if caption then paint_caption(bb, caption, w, map_h, pad) end
         local line = Screen:scaleBySize(2)
         bb:paintRect(0, map_h, w, line, Blitbuffer.COLOR_BLACK)
         local x, top, inner = pad, map_h + line + pad, strip_h - line - 2 * pad
@@ -133,6 +377,7 @@ function M.install(Whereabouts)
         if chapter ~= "" then
             y = y + text_at(bb, chapter, Font:getFace("cfont", 17), x, y, text_w)
         end
+        local bottom = top + inner
         if done then
             local bar_h = Screen:scaleBySize(8)
             local label = T(_("%1% read"), math.floor(done * 100 + 0.5))
@@ -143,8 +388,17 @@ function M.install(Whereabouts)
             local label_h = TextWidget:new{ text = label, face = label_face }
             local lh = label_h:getSize().h
             label_h:free()
-            text_at(bb, label, label_face, x, bar_y - lh - Screen:scaleBySize(2), text_w)
+            bottom = bar_y - lh - Screen:scaleBySize(2)
+            text_at(bb, label, label_face, x, bottom, text_w)
             ProgressWidget:new{ width = text_w, height = bar_h, percentage = done, ticks = nil }:paintTo(bb, x, bar_y)
+        end
+        if quote then
+            local gap = Screen:scaleBySize(4)
+            local box = require("ui/widget/textboxwidget"):new{ text = "“" .. quote .. "”", width = text_w,
+                face = Font:getFace("noto/NotoSans-Italic.ttf", 14), line_height = 0.15,
+                height = math.max(1, bottom - y - 2 * gap), height_adjust = true, height_overflow_show_ellipsis = true }
+            if box:getSize().h <= bottom - y then box:paintTo(bb, x, y + gap) end
+            box:free()
         end
         return bb
     end

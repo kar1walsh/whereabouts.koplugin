@@ -4,6 +4,7 @@
 --             views = { { text =, current =, callback = }, ... } or nil,
 --             above = function(pos) for a tap between the top of the bar and the switch: true if it
 --                 was for what is above the bar, or nil,
+--             wide = true: the switch takes the whole width (no buttons beside it),
 --             title = shown in place of the switch when there are no views,
 --             left, right = { { icon = (one of MapBar.icons), callback = }, ... } }
 -- Device-only, like mapwidget.lua.
@@ -116,6 +117,7 @@ function MapBar:init()
         self.parts[#self.parts + 1] = fields
     end
     local from_view, to_view = MapBar.span(#self.left, #self.right)
+    if self.wide then from_view, to_view = 0, 1 end
     -- Each side's buttons share its space evenly, so neither side has a gap.
     local left_w, right_w = from_view / math.max(1, #self.left), from_view / math.max(1, #self.right)
     for i, b in ipairs(self.left) do

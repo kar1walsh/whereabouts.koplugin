@@ -62,6 +62,31 @@ return {
             return items
         end
 
+        -- Book Type: a scan finds it out, and the reader can change it.
+        function Whereabouts:genreMenu()
+            local names = { history = _("History"), fiction = _("Fiction") }
+            local items = {}
+            for i, id in ipairs({ "history", "fiction" }) do
+                items[i] = {
+                    text = names[id],
+                    radio = true,
+                    checked_func = function() return bookdata.genre(self:getBook()) == id end,
+                    callback = function()
+                        local D = self:getBook()
+                        bookdata.set_genre(D, id)
+                        D.guard = nil -- Spoiler Guard follows the type again
+                        self.book_dirty = true
+                        self:saveBook()
+                    end,
+                }
+            end
+            return {
+                text_func = function() return T(_("Book Type: %1"), names[bookdata.genre(self:getBook()) or ""] or _("Not Set")) end,
+                help_text = _("History: real events, with biographies and travel. Spoiler Guard is off, and a place with an old name says what it is called today.\n\nFiction: novels and stories. Spoiler Guard is on.\n\nA scan sets this by itself. Your own choice stays."),
+                sub_item_table = items,
+            }
+        end
+
         -- Book's Maps: the book's maps on one screen, and what can be done with them.
         function Whereabouts:bookMapsDialog()
             local D = self:getBook()
@@ -71,7 +96,10 @@ return {
                 lines[1] = _("None chosen: the world map is used.")
             else
                 lines[1] = T(N_("1 map:", "%1 maps:", #maps), #maps)
-                for i, m in ipairs(maps) do lines[#lines + 1] = "• " .. self:mapTitle(m, i) end
+                for i, m in ipairs(maps) do
+                    local title = self:mapTitle(m, i)
+                    lines[#lines + 1] = "• " .. (bookmap.first(D) == m.id and T(_("%1 (default)"), title) or title)
+                end
             end
             local dialog
             local function go(method)
@@ -95,6 +123,24 @@ return {
             UIManager:show(dialog)
         end
 
+        -- A long press on a map: makes it the one this book opens on, or, when it is
+        -- already, goes back to the map with most of the places. done(): afterwards.
+        function Whereabouts:askDefaultMap(id, title, done)
+            local D = self:getBook()
+            local clear = bookmap.first(D) == id
+            UIManager:show(ConfirmBox:new{
+                text = clear and T(_("“%1” is this book's default map. Stop using it as the default?\n\nThe map with the most places then opens first."), title)
+                    or T(_("Always open this book on “%1”?"), title),
+                ok_text = clear and _("Remove Default") or _("Set as Default"),
+                ok_callback = function()
+                    D.first_map = not clear and id or nil
+                    self.book_dirty = true
+                    self:saveBook()
+                    if done then done() end
+                end,
+            })
+        end
+
         -- The map's tiles ------------------------------------------------------
 
         -- The tile source of the book's map, or nil (none chosen, or it cannot be
@@ -107,18 +153,22 @@ return {
         end
 
         -- The map most of view's places are on (view: at, scope, page, map, key).
-        -- A Show on Map target opens on the best map for it.
+        -- A Show on Map target opens on the best map for it; otherwise the reader's
+        -- choice of map to open first comes before any count.
         function Whereabouts:pickMap(D, view)
             local target = view.key and (D.places[view.key] or view.place)
             local home = target and bookmap.home(D, target)
             if home then return home end
-            local all = viewmodel.book_map(D, view.at)
+            local first = bookmap.first(D)
+            if first then return first end
+            local at = viewmodel.on_map(view.at)
+            local all = viewmodel.book_map(D, at)
             local set = all
             local scope = view.scope or "page"
             if scope ~= "book" then
-                set = viewmodel.pins_of(all, viewmodel.chapter_mentions(D, view.at))
+                set = viewmodel.pins_of(all, viewmodel.chapter_mentions(D, at))
                 if scope == "page" then
-                    local page = viewmodel.pins_of(all, viewmodel.page_mentions(D, view.at, view.page or ""))
+                    local page = viewmodel.pins_of(all, viewmodel.page_mentions(D, at, view.page or ""))
                     if #page > 0 then set = page end
                 end
                 if #set == 0 then set = all end
@@ -154,17 +204,25 @@ return {
         -- The name the plugin gives map m, before any repeat is numbered: its
         -- printed title, its caption, the places it draws, or "Map N".
         -- A title printed all in capitals, "WILDERLAND", reads as "Wilderland".
+        -- "HMS" stays as it is.
+        local CAPS = { hms = true, uss = true, ss = true, usa = true, uk = true, ii = true, iii = true, iv = true }
         local function not_shouting(title)
             if title:find("%u") and not title:find("%l") then
-                return viewmodel.capitalised(title:lower())
+                return (viewmodel.capitalised(title:lower()):gsub("%f[%w]%a+%f[%W]", function(word)
+                    return CAPS[word:lower()] and word:upper() or nil
+                end))
             end
             return title
         end
 
         local function own_name(self, D, m, i)
             if type(m.name) == "string" and m.name ~= "" then return m.name end
-            if type(m.printed) == "string" and m.printed ~= "" then return not_shouting(m.printed) end
             local caption = bookpics.useful_title(m.title)
+            if type(m.printed) == "string" and m.printed ~= "" then
+                -- The caption has the same title with its capitals right.
+                if caption and caption:upper() == m.printed:upper() then return not_shouting(caption) end
+                return not_shouting(m.printed)
+            end
             if caption then return not_shouting(caption) end
             local names = named_places(D, m)
             if #names == 3 then return T(_("Map of %1, %2 and %3"), names[1], names[2], names[3]) end
@@ -192,20 +250,28 @@ return {
         function Whereabouts:chooseShownMap()
             local view = self.view
             if not (view and view.kind == "book") then return end
+            local D = self:getBook()
             local dialog
             local function row(id, title)
+                local first = bookmap.first(D) == id
                 return { {
-                    text = (id == view.map and "✓ " or "") .. title,
+                    text = (id == view.map and "✓ " or "") .. (first and T(_("%1 (default)"), title) or title),
                     align = "left",
                     callback = function()
                         UIManager:close(dialog)
                         if id ~= view.map then self:reopenMap(id) end
                     end,
+                    hold_callback = function()
+                        self:askDefaultMap(id, title, function()
+                            UIManager:close(dialog)
+                            self:guarded("chooseShownMap")
+                        end)
+                    end,
                 } }
             end
             local buttons = { row(bookmap.WORLD, _("World Map")) }
-            for i, m in ipairs(bookdata.maps(self:getBook())) do buttons[#buttons + 1] = row(m.id, self:mapTitle(m, i)) end
-            dialog = ButtonDialog:new{ title = _("Maps"), buttons = buttons }
+            for i, m in ipairs(bookdata.maps(D)) do buttons[#buttons + 1] = row(m.id, self:mapTitle(m, i)) end
+            dialog = ButtonDialog:new{ title = _("Maps") .. "\n" .. _("Hold a map to make it the default."), buttons = buttons }
             UIManager:show(dialog)
         end
 
@@ -246,7 +312,7 @@ return {
         function Whereabouts:dropPicture()
             local held = self.picture
             self.picture = nil
-            if held and held.source then pcall(held.source.free, held.source) end
+            if held and held.source and held ~= self.picture_kept then pcall(held.source.free, held.source) end
         end
 
         -- Choosing the map -----------------------------------------------------
@@ -294,6 +360,17 @@ return {
                 title_text = T(_("Picture %1 of %2"), i, #pics),
                 caption = pic.alt,
             }
+            -- Holding a picture (not dragging it) makes it the map the book opens on.
+            local release = viewer.onHoldRelease
+            function viewer.onHoldRelease(v, arg, ges)
+                local x, y = v._pan_relative_x or 0, v._pan_relative_y or 0
+                local still = v._panning and ges and ges.pos and math.abs(ges.pos.x - x) < (v.pan_threshold or 0)
+                    and math.abs(ges.pos.y - y) < (v.pan_threshold or 0)
+                if not still then return release(v, arg, ges) end
+                v._panning = false
+                self:guarded("holdBookPicture", { path = pic.path, w = w, h = h, title = pic.alt }, pics)
+                return true
+            end
             -- Closing the picture asks whether it is the map.
             function viewer.onClose(v)
                 UIManager:close(v)
@@ -321,6 +398,29 @@ return {
                 return true
             end
             UIManager:show(viewer)
+        end
+
+        -- A picture held in the chooser: the default map, added to the book's maps first.
+        function Whereabouts:holdBookPicture(pic, pics)
+            local D = self:getBook()
+            local function find()
+                for _i, m in ipairs(bookdata.maps(D)) do if m.path == pic.path then return m end end
+            end
+            local have = find()
+            if have then return self:askDefaultMap(have.id, self:mapTitle(have)) end
+            UIManager:show(ConfirmBox:new{
+                text = _("Add this map and always open this book on it?"),
+                ok_text = _("Set as Default"),
+                ok_callback = function()
+                    if not bookdata.add_map(D, pic) then
+                        info(T(_("This book already has %1 maps. Remove one under This Book → Book's Maps first."), bookdata.MAX_MAPS))
+                        return
+                    end
+                    D.first_map, pics.added = find().id, true
+                    self.book_dirty = true
+                    self:saveBook()
+                end,
+            })
         end
 
         -- Adds pic as one of the book's maps, then shows the next picture.

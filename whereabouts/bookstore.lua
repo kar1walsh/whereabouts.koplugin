@@ -20,9 +20,12 @@ function bookstore.open(path)
     -- LuaSettings:open falls back to .old without saying so, and the next
     -- save would then lose the broken file. So the file is read here first.
     local settings, broken
+    -- Nothing at all in it, as a device that lost its power can leave one: nothing to
+    -- keep, so it is as if there were none.
     local f = io.open(path, "rb")
-    if f then
-        f:close()
+    if f then f:close() end
+    local content = f and read(path)
+    if f and (not content or content:find("[^%z%s]")) then
         local ok, t = pcall(dofile, path)
         if ok and type(t) == "table" then
             settings = LuaSettings:extend{ file = path, data = t }

@@ -134,6 +134,15 @@ function bookmap.home(D, place, ctx)
     return bookmap.maps_of(D, place, ctx)[1]
 end
 
+-- The map the reader wants the book to open on (its default map), or nil: automatic.
+-- One since removed, or that cannot be read, counts as automatic.
+function bookmap.first(D)
+    local id = D.first_map
+    if not id or not bookmap.active(D) then return nil end
+    if id == bookmap.WORLD or bookdata.map(D, id) and not bookmap.skip[id] then return id end
+    return nil
+end
+
 -- The map most of pins live on. Ties: current, then the world map unless the
 -- book is set in a fictional world, then the first book map.
 function bookmap.choose(D, pins, current, kind)

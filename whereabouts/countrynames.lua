@@ -92,6 +92,7 @@ end
 --   letters; "normal"; "small", for a country with no room for more.
 -- opts.boxes: { x, y, w, h } on the screen to stay clear of.
 -- opts.skip: { [ISO code] = true } for countries named already.
+-- opts.names: { [ISO code] = name } for countries to go by another name ("Siam").
 -- opts.printed_at(box) -> bool: something is printed there; asked where the data has no names.
 -- Returns the names to draw, { name, code, x, y, w, h, style }, and the printed names to take off
 -- the map, { x, y, w, h, sx, sy }: those of countries, which would be taken for cities, and
@@ -290,10 +291,11 @@ function M:place(view, opts)
         local glimpse = not s.x and seen_px < GLIMPSE * c[5] / (f * f) and seen_px < w * h / 10
         if not skip[c[2]] and not territory and not glimpse then
             local box, style
+            local name = opts.names and opts.names[c[2]] or c[1]
             for _, try in ipairs({ { "wide" }, { "normal" }, { "small" }, { "normal", true }, { "small", true } }) do
                 if not try[2] or z <= self.data.sheet_zoom then
                     style = try[1]
-                    box = find(s, c[1], style, try[2])
+                    box = find(s, name, style, try[2])
                     if box then break end
                 end
             end
@@ -304,7 +306,7 @@ function M:place(view, opts)
                         if cities[i] == city then table.remove(cities, i) end
                     end
                 end
-                box.name, box.code, box.style = c[1], c[2], style
+                box.name, box.code, box.style = name, c[2], style
                 boxes[#boxes + 1] = box
                 out[#out + 1] = box
             end

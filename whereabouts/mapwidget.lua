@@ -79,6 +79,8 @@ local MapWidget = InputContainer:extend{
     moved = false, -- the reader has dragged the map
     on_pin_tap = nil,
     on_hold = nil,
+    on_list = nil, -- the list button: only with views, unless
+    list_always = false,
     hide_pins = false, -- the reader has hidden the places to see the map's own names
     on_pins_toggle = nil, -- (hidden) after the reader hides or shows them
     fade_switch = true, -- false: the reader wants no Fade Map switch
@@ -184,7 +186,7 @@ function MapWidget:_bar()
     -- Left: Maps, Fit All, List. Middle: Page/Chapter/Book. Right: zoom, then Close.
     local left = { { icon = "target", callback = function() self:fitAll() end } }
     if self.on_maps then table.insert(left, 1, { icon = "maps", callback = self.on_maps }) end
-    if self.views and self.on_list then left[#left + 1] = { icon = "list", callback = self.on_list } end
+    if (self.views or self.list_always) and self.on_list then left[#left + 1] = { icon = "list", callback = self.on_list } end
     local right = {
         { icon = "minus", callback = function() self:zoomBy(-1) end },
         { icon = "plus", callback = function() self:zoomIn() end },
@@ -277,10 +279,24 @@ function MapWidget:_fitView()
     if self.source.whole_view then
         self.moved = false
         local s = self.source
-        self:_fitWith(function()
-            self:_setView(0, 0, require("whereabouts/picgeo").whole_zoom(s.w, s.h, self.map_w, self.map_h,
-                s.min_zoom, s.max_zoom))
-        end)
+        local whole = require("whereabouts/picgeo").whole_zoom(s.w, s.h, self.map_w, self.map_h, s.min_zoom, s.max_zoom)
+        -- close_up: how much closer than the whole of it the focus may be shown.
+        if self.close_up and self.focus and self.focus[1] and self:_fitPins(self.focus, whole + self.close_up) then
+            if self.z <= whole then
+                self:_setView(0, 0, whole)
+            else
+                -- No blank paper beside the picture where the picture can fill the screen.
+                local world = geo.TILE * 2 ^ self.z
+                local function inside(c, side, room)
+                    local reach = (world * side / math.max(s.w, s.h) - room) / 2
+                    if reach <= 0 then return world / 2 end
+                    return math.max(world / 2 - reach, math.min(world / 2 + reach, c))
+                end
+                self.cx, self.cy = inside(self.cx, s.w, self.map_w), inside(self.cy, s.h, self.map_h)
+            end
+            return true
+        end
+        self:_fitWith(function() self:_setView(0, 0, whole) end)
         return true
     end
     return self:_fitPins(self.focus or self.pins, self.fit_zoom)
@@ -355,8 +371,12 @@ local LETTERING = {
 }
 local PLAIN = { size = 14 } -- capitals, cities and towns alike: the markers tell them apart
 
-function MapWidget:_labelWidget(text, symbol)
+-- strong: the one place that stands out (stand_out): larger and bold.
+function MapWidget:_labelWidget(text, symbol, strong)
     local style = LETTERING[symbol] or PLAIN
+    if strong then
+        style = { size = style.size + 5, bold = true, spaced = style.spaced, italic = style.italic }
+    end
     local face = style.italic and Font:getFace("noto/NotoSans-Italic.ttf", style.size) or Font:getFace("cfont", style.size)
     local max_width = math.floor(self.map_w / (style.spaced and 2 or 3))
     local bold = style.bold or self.bold_labels
@@ -373,7 +393,8 @@ end
 -- found is added to boxes. nil: no room.
 function MapWidget:_placeLabel(hit, boxes)
     local sx, sy, symbol = hit.x, hit.y, hit.pin.symbol
-    local tw = self:_labelWidget(hit.pin.label or hit.pin.place.name, symbol)
+    local tw = self:_labelWidget(hit.pin.label or hit.pin.place.name, symbol,
+        self.stand_out ~= nil and hit.pin.place.key == self.stand_out)
     local size, pad = tw:getSize(), self.label_pad
     local w, h = size.w + 2 * pad, size.h
     local left, top = sx - math.floor(w / 2), sy - math.floor(h / 2)
@@ -448,6 +469,7 @@ function MapWidget:_countryNames(left, top, boxes)
     local names, off = self.country_names:place(view, {
         boxes = boxes,
         skip = skip,
+        names = self.book_countries,
         measure = function(name, style)
             local key = self:_countryGrows() .. style .. name
             local size = self.country_sizes[key]
@@ -933,7 +955,7 @@ function MapWidget:update(args)
     end
     if args.views ~= nil then self.views = args.views or nil end
     if args.views ~= nil or args.title ~= nil then self:_layout() end
-    for _i, field in ipairs({ "bold_labels", "fade_switch", "fade_map", "scale" }) do
+    for _i, field in ipairs({ "bold_labels", "fade_switch", "fade_map", "scale", "book_countries" }) do
         if args[field] ~= nil then self[field] = args[field] end
     end
     for _i, field in ipairs({ "focus", "home", "fit_zoom" }) do

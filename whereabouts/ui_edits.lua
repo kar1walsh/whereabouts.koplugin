@@ -81,8 +81,47 @@ local function ask(title, ok_text, on_ok, other)
     dialog:onShowKeyboard()
 end
 
+-- Other names for a country that are no older than its own.
+local STILL_USED = { america = true, states = true, britain = true, ["great britain"] = true,
+    england = true, scotland = true, wales = true, holland = true }
+
+-- The same name spelt a little differently: "Dalat" and "Đà Lạt", "Macao" and "Macau".
+local function same_spelling(a, b)
+    a, b = a:gsub("[^%w]", ""), b:gsub("[^%w]", "")
+    local row = {}
+    for j = 0, #b do row[j] = j end
+    for i = 1, #a do
+        local corner
+        corner, row[0] = row[0], i
+        for j = 1, #b do
+            local up = row[j]
+            row[j] = math.min(up + 1, row[j - 1] + 1, corner + (a:byte(i) == b:byte(j) and 0 or 1))
+            corner = up
+        end
+    end
+    return row[#b] <= math.max(1, math.floor(math.max(#a, #b) / 4))
+end
+
 return {
     install = function(Whereabouts)
+        -- The map has the book's own name; this is what the place is called today, when the book has another name
+        -- for it ("Constantinople"). nil when it is the same or only a longer or shorter one,
+        -- for a building, a mountain or a wide region, and where the scan was not sure which place it is.
+        function Whereabouts:todaysName(pin)
+            local now = pin.place.name
+            if not now or pin.place.fictional or pin.place.approximate then return nil end
+            if pin.symbol == "other" or pin.symbol == "historic" then return nil end
+            local kind = pin.place.kind
+            if kind == "mountain" or kind == "pass" or pin.symbol == "region" and kind ~= "island" then return nil end
+            local label = trimmed(pin.label)
+            if label == label:upper() then return nil end -- "U.S."
+            local fold = self.pack and self.pack.fold.fold or string.lower
+            -- Vietnamese names in the map have an Icelandic letter for their D.
+            local a, b = fold(label):gsub("^the ", ""), fold((now:gsub("\195\144", "D")))
+            if a == "" or STILL_USED[a] or a:find(b, 1, true) or b:find(a, 1, true) or same_spelling(a, b) then return nil end
+            return now
+        end
+
         -- Where a place is, without the name the book uses, and a note when that is
         -- only approximate (or nil).
         function Whereabouts:whereText(pin)
@@ -102,6 +141,8 @@ return {
                     where[#where + 1] = s
                 end
             end
+            local today = not on_book and self:todaysName(pin)
+            if today and where[1] == today then where[1] = T(_("Today: %1"), today) end
             local note
             if on_book then
                 -- Placed on the book's own map: by its label, or beside a place it is near.
@@ -191,11 +232,24 @@ return {
             if pin.can_change_symbol then
                 table.insert(list, 2, { text = _("Change Symbol…"), callback = function() self:guarded("chooseSymbol", pin) end })
             end
+            local key, D = pin.place.key, self:getBook()
+            if D.places[key] then
+                local hidden = bookdata.is_hidden(D, key)
+                table.insert(list, #list - 1, { text = hidden and _("Show on Map Again") or _("Hide from Map"),
+                    callback = function() self:guarded("hidePlace", key, not hidden) end })
+            end
             box = ButtonDialog:new{
                 title = pin.label or pin.place.name,
                 buttons = rows_closing(function() return box end, list),
             }
             UIManager:show(box)
+        end
+
+        -- For a place that does not matter to the story: off every view of the map and
+        -- the sleep screen, but still in the list, where it can be shown again.
+        function Whereabouts:hidePlace(key, hidden)
+            bookdata.set_hidden(self:getBook(), key, hidden)
+            self:editDone(key, not hidden and key or nil, false)
         end
 
         -- A place the map shows as Other: the reader picks the symbol it gets instead.
@@ -299,6 +353,7 @@ return {
         function Whereabouts:repointPin(D, pin, new_key)
             local old_key = pin.place.key
             local own, shared = self:splitNorms(D, pin)
+            if old_key ~= new_key then bookdata.clear_marks(D, old_key) end
             for _i, norm in ipairs(shared) do bookdata.redirect(D, norm, old_key, new_key) end
             bookdata.repoint(D, old_key, new_key, own)
             self:editDone(old_key, new_key, true)
@@ -392,6 +447,7 @@ return {
             local D = self:getBook()
             local key = pin.place.key
             local norms, shared = self:splitNorms(D, pin)
+            bookdata.clear_marks(D, key)
             for _i, norm in ipairs(norms) do bookdata.remove_name(D, norm) end
             for _i, norm in ipairs(shared) do bookdata.redirect(D, norm, key, nil) end
             self:editDone(key, nil, false)

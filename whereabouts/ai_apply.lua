@@ -337,6 +337,22 @@ local function area_instead(full, norm, ctx)
     end
 end
 
+-- "Canton" is the city of Guangzhou, not the province of Guangdong that goes by the
+-- name too: the big town that has it, in a state called something else. nil when
+-- the state is meant.
+local function town_instead(area, norm, quote, ctx)
+    if not area or area.fcode ~= "ADM1" or has_word(ctx.fold(area.name or ""), norm) then return nil end
+    local folded, best = ctx.fold(quote or ""), nil
+    for _, word in ipairs({ "province", "state", "region" }) do
+        if has_word(folded, norm .. " " .. word) or has_word(folded, word .. " of " .. norm) then return nil end
+    end
+    for _, row in ipairs(ctx.lookup(norm)) do
+        if row.kind == "town" and row.country == area.country and row.admin1 == area.admin1 and rank.strong(row)
+            and (not best or (row.population or 0) > (best.population or 0)) then best = row end
+    end
+    return best
+end
+
 -- Whether the passage has the name only inside a longer name Gemini also
 -- answered for, or that is on the map: "Dove" in "Lonesome Dove".
 local function inside_longer(folded, norm, answered)
@@ -500,6 +516,8 @@ local function check(rec, part, ctx)
     if not full and (inside_longer(folded, norm, ctx.answered) or inside_longer(folded, norm, ctx.settled.norms)) then return nil, "part_of_name" end
     local area = area_instead(full, norm, ctx)
     if area then place, full = { row = plain(area) }, area end
+    local town = town_instead(full, norm, quote, ctx)
+    if town then place, full = { row = plain(town) }, town end
     local doubt = not (place and place.ai and place.ai.fictional)
         and people.in_passage(part.text, rec.name, start, stop, ctx, place and place.row, rec.type)
     if not doubt and place and not ctx.chosen(norm) then
@@ -533,6 +551,12 @@ end
 
 -- An approximate place: the one already made for this name or under the same
 -- modern name ("the Walls" and "Adobe Walls"), or a new one.
+-- A new key for a place of Gemini's: never that of a place still kept.
+local function new_key(D, A)
+    repeat A.next_place = (A.next_place or 0) + 1 until not D.places["a" .. A.next_place]
+    return "a" .. A.next_place
+end
+
 local function ai_place(D, item)
     local fields = item.place.ai
     local anchor = fields.anchor_row
@@ -544,8 +568,7 @@ local function ai_place(D, item)
                 return key
             end
         end
-        A.next_place = (A.next_place or 0) + 1
-        local key = "a" .. A.next_place
+        local key = new_key(D, A)
         D.places[key] = { key = key, norm = item.norm, name = item.text, ai = true, fictional = true,
             invented = true, kind = "fictional", anchor = fields.anchor_name, type = fields.type }
         return key
@@ -561,8 +584,7 @@ local function ai_place(D, item)
             if not anchor and geo.distance_km(p.lat, p.lon, fields.lat, fields.lon) <= NEAR.town then return key end
         end
     end
-    A.next_place = (A.next_place or 0) + 1
-    local key = "a" .. A.next_place
+    local key = new_key(D, A)
     local place = { key = key, norm = item.norm, ai = true, approximate = true, fictional = anchor ~= nil,
         type = fields.type }
     if anchor then
@@ -644,7 +666,7 @@ local function save_chapter(D, ch, items, summary, ignored)
         for from, key in pairs(to) do used[from], used[key] = true, true end
     end
     for key, p in pairs(D.places) do
-        if p.ai and not used[key] then D.places[key] = nil end
+        if p.ai and not used[key] and not bookdata.is_marked(D, key) then D.places[key] = nil end
     end
 end
 
@@ -739,6 +761,106 @@ function ai_apply.covers(reply, ch, candidates, fold_text)
         end
     end
     return listed > 0
+end
+
+-- Names Gemini passed over or was unsure of in one chapter, though it placed them
+-- in others: "England" in chapter 9 is the England of chapters 1 to 8. They become
+-- mentions of that place. Not a name with two places (unless nearly all of its mentions
+-- are one of them), one that is also somebody's, or one the reader has decided about.
+-- Returns how many.
+local FILL = { skipped = 1, rejected = 2, mismatch = 2 } -- chapters that must have it
+local MOSTLY = 5 -- times as many mentions as all the others together
+local function bare(norm)
+    return (norm:gsub("^the (.)", "%1"))
+end
+-- The name stands in the passage by itself: not "Latin America" or "New York Times".
+local PART_OF = { latin = true, north = true, south = true, east = true, west = true, central = true,
+    northern = true, southern = true, eastern = true, western = true, new = true, old = true }
+local function by_itself(quote, name)
+    if type(quote) ~= "string" or type(name) ~= "string" then return true end
+    local from, to = quote:find(name, 1, true)
+    if not from then return true end
+    local before = quote:sub(1, from - 1):match("(%u%l+) $")
+    return not (before and PART_OF[before:lower()]) and not quote:find("^ %u%l", to + 1)
+end
+function ai_apply.fill_in(D)
+    local A = D.ai
+    if type(A) ~= "table" or type(A.unresolved) ~= "table" or not next(A.unresolved) then return 0 end
+    local known, characters = {}, A.characters or {}
+    for _, m in ipairs(D.mentions) do
+        local p = D.places[m.key]
+        if p and m.norm and bookdata.layer(m) == "ai" and not (A.not_places or {})[m.key .. "|" .. m.norm] then
+            local norm = bare(m.norm)
+            local k = known[norm]
+            if not k then
+                k = { places = {}, total = 0 }
+                known[norm] = k
+            end
+            local at = k.places[m.key] or { chs = {}, n = 0, times = 0 }
+            k.places[m.key] = at
+            at.times, k.total = at.times + 1, k.total + 1
+            if p.fictional and not p.invented then k.fictional = true end
+            if p.invented then k.invented = true end
+            if not at.chs[m.ch] then at.chs[m.ch], at.n = true, at.n + 1 end
+        end
+    end
+    for _, k in pairs(known) do
+        for key, at in pairs(k.places) do
+            if not k.fictional and at.times >= MOSTLY * (k.total - at.times) then k.key, k.n = key, at.n end
+        end
+    end
+    local filled = 0
+    for ch, list in pairs(A.unresolved) do
+        local left = {}
+        for _, u in ipairs(list) do
+            local k = u.norm and known[bare(u.norm)]
+            local signs = characters[bare(u.norm)] or 0
+            -- Without a reason: from before the scan knew that the book has a world of its own.
+            local need = u.why and FILL[u.why] or not u.why and k and k.invented and 1
+            if k and k.key and by_itself(u.quote, u.name) and need and k.n >= need and signs < bookdata.MIN_SIGNS and signs * MOSTLY <= k.total
+                and not bookdata.is_removed(D, u.norm) and not bookdata.choice(D, u.norm)
+                and not (D.edits.split or {})[u.norm] then
+                bookdata.add_mention(D, { key = k.key, text = u.name, norm = u.norm, ch = ch, off = u.off,
+                    source = "ai", quote = u.quote, times = 1 })
+                filled = filled + 1
+            else
+                left[#left + 1] = u
+            end
+        end
+        A.unresolved[ch] = left[1] and left or nil
+    end
+    return filled
+end
+
+-- Puts right what earlier versions saved: see fill_in and town_instead. ctx: lookup,
+-- fold. Returns whether anything changed.
+function ai_apply.repair(D, ctx)
+    if type(D.ai) ~= "table" then return false end
+    local changed = ai_apply.fill_in(D) > 0
+    local touched = {}
+    for _, key in pairs(D.edits.resolved) do touched[key] = true end
+    for _, to in pairs(D.edits.split or {}) do
+        for from, key in pairs(to) do touched[from], touched[key] = true, true end
+    end
+    local moved = {}
+    for _, m in ipairs(D.mentions) do
+        local p = D.places[m.key]
+        if p and p.id and p.kind == "region" and m.norm and bookdata.layer(m) == "ai" and not touched[m.key]
+            and not bookdata.is_marked(D, m.key) and not has_word(ctx.fold(p.name or ""), m.norm) then
+            local area
+            for _, row in ipairs(ctx.lookup(m.norm)) do if row.id == p.id then area = row end end
+            local town = town_instead(area, m.norm, m.quote, ctx)
+            if town then
+                moved[m.key] = true
+                m.key = bookdata.add_place(D, plain(town))
+                D.places[m.key].spots = D.places[m.key].spots or p.spots
+                changed = true
+            end
+        end
+    end
+    for _, m in ipairs(D.mentions) do moved[m.key] = nil end
+    for key in pairs(moved) do D.places[key] = nil end
+    return changed
 end
 
 -- Checks a parsed reply and saves it. ctx: parts, the texts sent ({ ch, text,
@@ -880,6 +1002,7 @@ function ai_apply.receive(D, reply, ctx)
         A.context[name] = reply.book[name] or A.context[name]
     end
     if reply.book.world then bookdata.vote_kind(D, reply.book.world) end
+    if reply.book.genre then bookdata.vote_genre(D, reply.book.genre) end
     local function unanswered(part)
         if next(by_ch[part.ch].answered) then return false end
         local listed = 0
@@ -909,6 +1032,8 @@ function ai_apply.receive(D, reply, ctx)
             save_chapter(D, part.ch, items, summary, ctx.ignored or {})
         end
     end
+    local filled = ai_apply.fill_in(D)
+    summary.places, summary.unresolved = summary.places + filled, math.max(0, summary.unresolved - filled)
     return summary
 end
 

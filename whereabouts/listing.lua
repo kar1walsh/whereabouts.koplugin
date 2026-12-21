@@ -58,6 +58,30 @@ function listing.rows(pins, fold, by_kind)
     return out
 end
 
+-- My Atlas: countries, capitals, cities and towns apart. A capital is with the cities (or
+-- the towns, by its size: pin.size) too.
+listing.KINDS = { "country", "capital", "city", "town" }
+
+-- As rows, for the atlas. only: one of KINDS, or nil for all. Also returns how many places.
+function listing.atlas(pins, fold, by_kind, only)
+    local function of(kind)
+        local out = {}
+        for _, pin in ipairs(pins) do
+            if pin.symbol == kind or pin.symbol == "capital" and (pin.size or "city") == kind then out[#out + 1] = pin end
+        end
+        return out
+    end
+    local shown = only and of(only) or pins
+    if not by_kind then return listing.rows(shown, fold), #shown end
+    local out = {}
+    for _, kind in ipairs(only and { only } or listing.KINDS) do
+        for i, row in ipairs(listing.rows(of(kind), fold, true)) do
+            out[#out + 1] = i == 1 and { group = kind } or row
+        end
+    end
+    return out, #shown
+end
+
 -- Cuts rows into pages of height. A heading never ends a page, and a group that
 -- goes on over the page has its heading there again.
 function listing.pages(rows, height, row_h, head_h)

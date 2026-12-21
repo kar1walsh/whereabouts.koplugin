@@ -52,7 +52,7 @@ function bookpics.useful_title(alt)
     alt = alt:gsub("^[Ii]llustration:%s*", "")
     if alt == "" or GENERIC[alt:lower()] or alt:find("%.%a%a%a%a?$") then return nil end
     -- A description of the picture, not a name for it.
-    if #alt > 40 or alt:find("[%.!?]%s") then return nil end
+    if #alt > 50 or alt:find("[%.!?]%s") then return nil end
     -- A code ("0028m", "Fig 3"): no word of three letters or more besides "fig".
     local named = false
     for word in alt:gmatch("%a+") do

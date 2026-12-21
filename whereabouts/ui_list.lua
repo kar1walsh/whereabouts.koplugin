@@ -6,6 +6,7 @@ local UIManager = require("ui/uimanager")
 local T = require("ffi/util").template
 local _ = require("gettext")
 
+local bookdata = require("whereabouts/bookdata")
 local listing = require("whereabouts/listing")
 local viewmodel = require("whereabouts/viewmodel")
 local bookmap = require("whereabouts/bookmap")
@@ -41,10 +42,12 @@ return {
             local page = viewmodel.page_mentions(D, at, text or "")
             local shown = viewmodel.counted(D, at, pins, page, self.list_scope or "book")
             -- Places the map in use cannot show go last, under their own headings:
-            -- those another map shows, then those no map shows.
+            -- those another map shows, then those no map shows. One the reader hid from the
+            -- map stays where it is, and says so.
             local map_id = self:mapInUse(D)
             local placed, other, off = {}, {}, {}
             for _i, pin in ipairs(shown) do
+                pin.hidden = bookdata.is_hidden(D, pin.place.key) or nil
                 local list = bookmap.position(D, pin.place, map_id) and placed
                     or bookmap.home(D, D.places[pin.place.key] or pin.place) and other or off
                 list[#list + 1] = pin
@@ -149,7 +152,7 @@ return {
         function Whereabouts:showFromList(pin)
             local D = self:getBook()
             local shown = bookmap.pins(D, { pin }, self:mapInUse(D))[1]
-            if not shown then return self:showPlaceCard(pin) end -- not on this map
+            if not shown or bookdata.is_hidden(D, pin.place.key) then return self:showPlaceCard(pin) end -- not on this map
             local scope = self.list_scope or "book"
             if self.list then UIManager:close(self.list) end
             if self.view and self.view.kind == "book" then

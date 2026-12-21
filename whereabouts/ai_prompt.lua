@@ -29,11 +29,12 @@ Rules:
 - A people, tribe or nationality is not a place: reject it when the text means the people ("the Mohawk", "a Seneca guide"), even if a town, state or river has the same name. Do not invent a homeland for it.
 - A military unit, vehicle, aircraft, ship, brand, company, newspaper, magazine, holiday, event or title of a story or song is not a place: reject it, even when it is named after one. A base, camp, headquarters, hotel or street is a place.
 - "book" gives the story's broad setting and period in a few words, or null if unknown.
-- "world" says where the story is set: "real" (the real world), "real_invented" (the real world, with fictional towns or places in it), or "invented" (a fictional world, such as Middle-earth or an imaginary island).]]
+- "world" says where the story is set: "real" (the real world), "real_invented" (the real world, with fictional towns or places in it), or "invented" (a fictional world, such as Middle-earth or an imaginary island).
+- "genre" says what the book itself is: "history" (it tells of real events: history, biography, memoir, travel, reporting) or "fiction" (novels and stories, historical novels too). Use null if the text does not show it.]]
 
 local REPLY_FORMAT = [[
 Reply with JSON only, no other text:
-{"book":{"setting":"<text or null>","period":"<text or null>","world":"real|real_invented|invented"},
+{"book":{"setting":"<text or null>","period":"<text or null>","world":"real|real_invented|invented","genre":"history|fiction|null"},
 "places":[{"ch":<chapter number>,"name":"<as written>","verdict":"accept","quote":"<exact passage>",
 "type":"<type>","modern_name":"<name or null>","country":"<ISO 3166 two-letter code>",
 "lat":<number>,"lon":<number>,"pick":"<id or null>","fictional":false,"anchor":"<real place or null>"},

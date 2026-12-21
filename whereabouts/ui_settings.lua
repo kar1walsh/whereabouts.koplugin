@@ -40,6 +40,42 @@ return {
                     callback = function(touchmenu) self:askGeminiKey(touchmenu) end,
                 },
                 {
+                    text_func = function()
+                        local names = { page = _("Page"), chapter = _("Chapter"), book = _("Book") }
+                        return T(_("Map Opens On: %1"), names[self:openOn() or ""] or _("Default"))
+                    end,
+                    help_text = _("The view the map opens on. Default: the page being read, or its chapter or the whole book when there is nothing to show. Page, Chapter or Book: always that view. Page, Chapter and Book on the map still switch between them."),
+                    sub_item_table_func = function()
+                        local items = {}
+                        for _i, v in ipairs({ { "default", _("Default") }, { "page", _("Page") }, { "chapter", _("Chapter") }, { "book", _("Book") } }) do
+                            items[#items + 1] = {
+                                text = v[2],
+                                radio = true,
+                                checked_func = function() return (self:openOn() or "default") == v[1] end,
+                                callback = function()
+                                    self.settings:saveSetting("open_on", v[1])
+                                    self.settings:flush()
+                                end,
+                            }
+                        end
+                        return items
+                    end,
+                },
+                -- Where the device draws its own sleep screen, only the map at the end of a book.
+                self:sleepScreenHere() and { text = _("Map Sleep Screen"), sub_item_table_func = function() return self:sleepMenu() end }
+                    or self:endMapItem(),
+                {
+                    text = _("Map Scale"),
+                    help_text = _("Kilometres and miles in the corner of the world map. A book's own maps have none."),
+                    checked_func = function() return self:mapScale() end,
+                    callback = function()
+                        self.settings:saveSetting("map_scale", not self:mapScale())
+                        self.settings:flush()
+                        local view = self.view
+                        if view and view.widget then view.widget:update{ scale = self:mapScale() } end
+                    end,
+                },
+                {
                     text = _("Bold Place Names"),
                     checked_func = function() return self.settings:isTrue("bold_names") end,
                     callback = function()
@@ -64,28 +100,6 @@ return {
                     end,
                 },
                 {
-                    text_func = function()
-                        local names = { page = _("Page"), chapter = _("Chapter"), book = _("Book") }
-                        return T(_("Map Opens On: %1"), names[self:openOn() or ""] or _("Default"))
-                    end,
-                    help_text = _("The view the map opens on. Default: the page being read, or its chapter or the whole book when there is nothing to show. Page, Chapter or Book: always that view. Page, Chapter and Book on the map still switch between them."),
-                    sub_item_table_func = function()
-                        local items = {}
-                        for _i, v in ipairs({ { "default", _("Default") }, { "page", _("Page") }, { "chapter", _("Chapter") }, { "book", _("Book") } }) do
-                            items[#items + 1] = {
-                                text = v[2],
-                                radio = true,
-                                checked_func = function() return (self:openOn() or "default") == v[1] end,
-                                callback = function()
-                                    self.settings:saveSetting("open_on", v[1])
-                                    self.settings:flush()
-                                end,
-                            }
-                        end
-                        return items
-                    end,
-                },
-                {
                     text = _("Last Place Mentioned"),
                     help_text = _("On a page or chapter that names no places, the map shows the last place mentioned before it, even in an earlier chapter, and says so for a moment."),
                     checked_func = function() return self:lastMentioned() end,
@@ -95,27 +109,10 @@ return {
                         self:refreshView()
                     end,
                 },
-                {
-                    text = _("Scale"),
-                    help_text = _("Kilometres and miles in the corner of the world map. A book's own maps have none."),
-                    checked_func = function() return self:mapScale() end,
-                    callback = function()
-                        self.settings:saveSetting("map_scale", not self:mapScale())
-                        self.settings:flush()
-                        local view = self.view
-                        if view and view.widget then view.widget:update{ scale = self:mapScale() } end
-                    end,
-                },
-                {
-                    text = _("Map Sleep Screen"),
-                    help_text = _("When the device sleeps, show the book's map with its places up to your page, and the cover, chapter and how far you are. It never shows places further on, whatever Spoiler Guard says. A book with no places gets a plain map.\n\nOn a Kindle with ads, Amazon shows its own sleep screen instead."),
-                    checked_func = function() return self:sleepScreenOn() end,
-                    callback = function()
-                        self.settings:saveSetting("sleep_screen", not self:sleepScreenOn())
-                        self.settings:flush()
-                    end,
-                },
             }
+            if require("whereabouts/ui_sync").URL then
+                table.insert(items, 2, { text = _("Coordinates (Sync Devices)"), sub_item_table_func = function() return self:syncMenu() end })
+            end
             -- Only while there is a map to get: otherwise its version is under About.
             if self.map_run or not self:mapVersion() or self:mapOutdated() then
                 table.insert(items, 1, {

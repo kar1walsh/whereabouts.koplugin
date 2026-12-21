@@ -119,6 +119,7 @@ end
 -- Gemini's results instead (what an offline scan counts). With at.offline also the
 -- matches of Scan Book Offline, where Gemini has not scanned the chapter and the
 -- reader has not decided about the name: for showing, never as evidence.
+-- With at.on_map not the places the reader hid from the map.
 function viewmodel.visible(D, at, which)
     local out, refused = {}, D.ai and D.ai.not_places -- what the final check took out
     local offline = at.offline and D.scan.offline and not bookdata.list_changed(D, "offline", at.chapters)
@@ -135,8 +136,17 @@ function viewmodel.visible(D, at, which)
             wanted = ai or chosen or (offline and m.source == "scan" and not by_ai[m.ch]
                 and not bookdata.is_removed(D, m.norm) and bookdata.choice(D, m.norm) == nil)
         end
+        if wanted and at.on_map and bookdata.is_hidden(D, m.key) then wanted = false end
         if wanted and trusted(D, m, at) then out[#out + 1] = m end
     end
+    return out
+end
+
+-- at, for a map: without the places hidden from it.
+function viewmodel.on_map(at)
+    local out = {}
+    for k, v in pairs(at) do out[k] = v end
+    out.on_map = true
     return out
 end
 
@@ -150,7 +160,7 @@ function viewmodel.book_map(D, at)
     table.sort(names)
     for _, norm in ipairs(names) do
         local key = bookdata.choice(D, norm)
-        if key and not known[key] then
+        if key and not known[key] and not (at.on_map and bookdata.is_hidden(D, key)) then
             known[key] = true
             pins[#pins + 1] = { place = D.places[key], count = 0, label = viewmodel.capitalised(D.places[key].name) }
         end
@@ -220,14 +230,14 @@ end
 
 -- The part of the world most of mentions are in: the pins within AREA_KM of
 -- one of them. Of equals, the one with the latest mention. nil: all of pins.
--- Also returns whether more than half of mentions are there.
+-- Also returns whether more than half of mentions are there, and the pin it is around.
 viewmodel.AREA_KM = 1000
 function viewmodel.main_area(pins, mentions)
     local weight, latest = {}, {}
     for i, m in ipairs(mentions) do
         weight[m.key], latest[m.key] = (weight[m.key] or 0) + 1, i
     end
-    local best, best_sum, best_latest = nil, 0, 0
+    local best, best_sum, best_latest, centre = nil, 0, 0, nil
     for _, c in ipairs(pins) do
         local near, sum, last = {}, 0, 0
         for _, pin in ipairs(pins) do
@@ -238,11 +248,25 @@ function viewmodel.main_area(pins, mentions)
             end
         end
         if sum > best_sum or sum == best_sum and last > best_latest then
-            best, best_sum, best_latest = near, sum, last
+            best, best_sum, best_latest, centre = near, sum, last, c
         end
     end
-    if not best or #best == #pins then return nil end
-    return best, best_sum * 2 > #mentions
+    if not best or #best == #pins then return nil, false, centre end
+    return best, best_sum * 2 > #mentions, centre
+end
+
+-- story, and the other pins within AREA_KM of centre: a place known from before
+-- belongs to the story as soon as the text names it, even when the scan's own
+-- mention in this chapter is further on (it can stand where its passage ends).
+function viewmodel.with_near(story, pins, centre)
+    if not centre then return story end
+    local has, out = {}, {}
+    for i, pin in ipairs(story) do has[pin.place.key], out[i] = true, pin end
+    for _, pin in ipairs(pins) do
+        if not has[pin.place.key] and geo.distance_km(centre.place.lat, centre.place.lon,
+            pin.place.lat, pin.place.lon) <= viewmodel.AREA_KM then out[#out + 1] = pin end
+    end
+    return out
 end
 
 -- The place of pins mentioned last: on the page, or else before its end.

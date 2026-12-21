@@ -50,7 +50,7 @@ local function well_formed(t, newer)
     if not tables(t, { "auto_resolved", "scan", "ai" }) then return false end
     if t.next_custom ~= nil and type(t.next_custom) ~= "number" then return false end
     if not tables(t.edits or {}, { "resolved", "removed" }, newer) then return false end
-    if not tables(t.edits or {}, { "chosen", "split" }) then return false end
+    if not tables(t.edits or {}, { "chosen", "split", "hidden", "symbols" }) then return false end
     for _, to in pairs((t.edits or {}).split or {}) do
         if type(to) ~= "table" then return false end
     end
@@ -261,6 +261,29 @@ function bookdata.add_custom_place(D, fields)
     return key
 end
 
+-- Places the reader keeps off the map (Hide from Map). They stay in the book and
+-- in its list, and a new scan leaves them hidden.
+function bookdata.is_hidden(D, key)
+    return D.edits.hidden ~= nil and D.edits.hidden[key] == true
+end
+
+function bookdata.set_hidden(D, key, hidden)
+    D.edits.hidden = D.edits.hidden or {}
+    D.edits.hidden[key] = hidden and true or nil
+end
+
+-- The place is removed, or its names go to another: what was set on it goes too.
+function bookdata.clear_marks(D, key)
+    if D.edits.hidden then D.edits.hidden[key] = nil end
+    if D.edits.symbols then D.edits.symbols[key] = nil end
+end
+
+-- Whether the reader has set something on the place itself. It is then kept while
+-- a new scan has yet to find it again.
+function bookdata.is_marked(D, key)
+    return bookdata.is_hidden(D, key) or (D.edits.symbols or {})[key] ~= nil
+end
+
 local function referenced(D, key)
     for _, m in ipairs(D.mentions) do
         if m.key == key then return true end
@@ -271,7 +294,7 @@ end
 -- Drops the places among keys that no mention, name or edit refers to any more.
 local function prune(D, keys)
     for key in pairs(keys) do
-        local used = referenced(D, key)
+        local used = referenced(D, key) or bookdata.is_marked(D, key)
         for _, k in pairs(D.edits.resolved) do used = used or k == key end
         for _, k in pairs(D.auto_resolved) do used = used or k == key end
         for _, to in pairs(D.edits.split or {}) do
@@ -671,6 +694,29 @@ function bookdata.vote_kind(D, kind)
     end
     D.kind_votes[kind] = (D.kind_votes[kind] or 0) + 1
     if D.kind_source ~= "reader" then bookdata.set_kind(D, after, "ai") end
+end
+
+-- "history" (what really happened: biographies and travel too), "fiction", or nil: not
+-- known. The spoiler guard follows it (Whereabouts:guardOn).
+bookdata.GENRES = { history = true, fiction = true }
+
+function bookdata.genre(D)
+    return bookdata.GENRES[D.genre] and D.genre or nil
+end
+
+-- The reader's own choice: scans leave it alone from then on.
+function bookdata.set_genre(D, genre)
+    if bookdata.GENRES[genre] then D.genre, D.genre_source = genre, "reader" end
+end
+
+-- Each scan reply gives its view: most of them decide, and a tie changes nothing.
+function bookdata.vote_genre(D, genre)
+    if not bookdata.GENRES[genre] or D.genre_source == "reader" then return end
+    local votes = type(D.genre_votes) == "table" and D.genre_votes or {}
+    votes[genre] = (tonumber(votes[genre]) or 0) + 1
+    D.genre_votes = votes
+    local now = bookdata.genre(D)
+    if not now or votes[genre] > (tonumber(votes[now]) or 0) then D.genre, D.genre_source = genre, "ai" end
 end
 
 -- The book's own maps ---------------------------------------------------------------

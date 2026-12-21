@@ -2,6 +2,7 @@
 -- symbol, where it is and how often it is mentioned, above the same bar as the map's.
 -- PlaceList:new{ title =, rows = (listing.rows), by_kind =, page =,
 --                scopes = the filter under the title (views of MapBar) or nil,
+--                no_story = true: without In Story Order,
 --                none = said when there are no rows,
 --                heading = fn(group id), where = fn(pin),
 --                on_tap = fn(pin), on_hold = fn(pin), on_kind = fn(by_kind),
@@ -62,14 +63,17 @@ function PlaceList:_layout()
     local function kind(text, by_kind)
         return { text = text, current = self.by_kind == by_kind, callback = function() self.on_kind(by_kind) end }
     end
+    local views = { kind(_("A–Z"), false), kind(_("By Kind"), true) }
+    if not self.no_story then views[3] = kind(_("In Story Order"), "story") end
     self.bar = MapBar:new{
         width = self.w, height = self.bar_h, y = self.h - self.bar_h,
-        views = { kind(_("A–Z"), false), kind(_("By Kind"), true), kind(_("In Story Order"), "story") },
+        views = views,
         left = { { icon = "back", off = self.page <= 1, callback = function() self:onPrevPage() end } },
         right = { { icon = "forward", off = self.page >= #self.pages, callback = function() self:onNextPage() end } },
     }
     self.filter = self.scopes and MapBar:new{
         width = self.w - 2 * self.pad, height = self.filter_h, y = self.head_h, views = self.scopes,
+        wide = #(self.scopes or {}) > 3,
     }
     self[1], self[2] = self.bar, self.filter
 end
@@ -107,10 +111,12 @@ function PlaceList:_row(bb, row, x, y)
     local to = x + self.w - pad
     if (pin.count or 0) > 0 then to = to - text(bb, tostring(pin.count), 16, to, mid, self.w, { right = true }) - pad end
     local where = self.where(pin)
-    if where == "" then
-        text(bb, pin.label, 20, from, mid, to - from)
-    else
-        text(bb, pin.label, 20, from, y + math.floor(self.row_h * 0.34), to - from)
+    local name_y = where == "" and mid or y + math.floor(self.row_h * 0.34)
+    -- A long name is cut, not the word after it.
+    local room = pin.hidden and math.floor((to - from) * 0.7) or to - from
+    local name_w = text(bb, pin.label, 20, from, name_y, room)
+    if pin.hidden then text(bb, _("(Hidden)"), 16, from + name_w + r, name_y, to - from - name_w - r) end
+    if where ~= "" then
         text(bb, where, 14, from, y + math.floor(self.row_h * 0.75), to - from)
     end
     bb:paintRect(from, y + self.row_h - line, x + self.w - pad - from, line, Blitbuffer.COLOR_LIGHT_GRAY)

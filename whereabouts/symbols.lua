@@ -21,11 +21,13 @@ local BY_KIND = {
 }
 -- A place without either: the last word of its name, or the first.
 local BY_WORD = {
-    sea = "water", ocean = "water", gulf = "water", bay = "water", lake = "water", strait = "water", channel = "water",
+    sea = "water", ocean = "water", gulf = "water", bay = "water", lake = "water", strait = "water", straits = "water",
+    channel = "water", narrow = "water", narrows = "water",
     river = "river", creek = "river", fork = "river",
     valley = "nature", mountain = "nature", mountains = "nature", mount = "nature", hill = "nature", hills = "nature",
     ridge = "nature", pass = "nature", canyon = "nature", peak = "nature", desert = "region",
     island = "region", islands = "region", peninsula = "region", highlands = "region", province = "region",
+    asia = "region", africa = "region", europe = "region",
     fort = "historic", castle = "historic", citadel = "historic",
 }
 
@@ -35,7 +37,8 @@ local function by_name(name)
     if last then return last end
     local first = name:match("^(%a+)%s+%a")
     -- "Lake Como", "Mount Sinai", "Gulf of Mexico", "Fort Smith".
-    if first == "lake" or first == "mount" or first == "fort" or first == "gulf" or first == "bay" then
+    if first == "lake" or first == "mount" or first == "fort" or first == "gulf" or first == "bay"
+        or first == "strait" or first == "straits" then
         return BY_WORD[first]
     end
 end
@@ -53,7 +56,7 @@ function symbols.of(place, row, capitals, label)
     -- The offline map counts parks as historic; many are only nature.
     if code == "PRK" and not historic_park(place.name or "") then sort = "nature" end
     -- Gemini calls an ocean a region.
-    if sort == "region" and place.ai and by_name(place.name) == "water" then sort = "water" end
+    if sort == "region" and place.ai and (by_name(place.name) == "water" or (place.name or ""):find("%a Passage$")) then sort = "water" end
     -- A city that is a province of its own: "Da Nang City".
     if sort == "region" and code == "ADM1" and (place.name or ""):find("%f[%a]City%f[%A]") then sort = "town" end
     if sort == "town" or sort == "other" then

@@ -16,6 +16,7 @@ local TYPES = { town = true, region = true, country = true, river = true, lake =
     island = true, site = true, other = true }
 local VERDICTS = { accept = true, reject = true, unresolved = true }
 local WORLDS = { real = true, real_invented = true, invented = true }
+local GENRES = { history = true, fiction = true }
 
 -- A string, on one line, trimmed and at most max characters (never cut
 -- inside one, nor, with whole, inside a word); nil when it is not a string or is empty.
@@ -49,7 +50,7 @@ end
 
 -- Where each record of a reply starts: a brace and any key but the outer ones.
 local RECORD = '{[ \t\r\n]*"([%a_]+)"[ \t\r\n]*:'
-local OUTER = { book = true, places = true, setting = true, period = true, world = true }
+local OUTER = { book = true, places = true, setting = true, period = true, world = true, genre = true }
 
 -- One record on its own. Gemini often forgets to escape the quotation marks
 -- of dialogue inside a passage: then those are escaped first.
@@ -158,6 +159,7 @@ function ai_parse.parse(text, sent, cut)
         out.book.setting = text_of(reply.book.setting, ai_parse.MAX_CONTEXT)
         out.book.period = text_of(reply.book.period, ai_parse.MAX_CONTEXT)
         if WORLDS[reply.book.world] then out.book.world = reply.book.world end
+        if GENRES[reply.book.genre] then out.book.genre = reply.book.genre end
     end
     for _, r in ipairs(records) do
         if #out.records >= ai_parse.MAX_RECORDS then break end
