@@ -30,6 +30,7 @@ local ignorelist = require("whereabouts/ignorelist")
 local matcher = require("whereabouts/matcher")
 local pack = require("whereabouts/pack")
 local rank = require("whereabouts/rank")
+local scanfile = require("whereabouts/scanfile")
 local tilesource = require("whereabouts/tilesource")
 local symbols = require("whereabouts/symbols")
 local viewmodel = require("whereabouts/viewmodel")
@@ -75,6 +76,32 @@ function Whereabouts:onDispatcherRegisterActions()
         title = _("Whereabouts: List of Places"),
         reader = true,
     })
+    Dispatcher:registerAction("whereabouts_menu", {
+        category = "none",
+        event = "WhereaboutsMenu",
+        title = _("Whereabouts: Open Menu"),
+        reader = true,
+    })
+    Dispatcher:registerAction("whereabouts_atlas", {
+        category = "none",
+        event = "WhereaboutsAtlas",
+        title = _("Whereabouts: My Atlas"),
+        reader = true,
+    })
+    Dispatcher:registerAction("whereabouts_guard", {
+        category = "none",
+        event = "WhereaboutsGuard",
+        title = _("Whereabouts: Spoiler Guard On/Off"),
+        reader = true,
+    })
+    if require("whereabouts/ui_sync").URL then
+        Dispatcher:registerAction("whereabouts_sync", {
+            category = "none",
+            event = "WhereaboutsSync",
+            title = _("Whereabouts: Sync Coordinates"),
+            reader = true,
+        })
+    end
     -- Gestures set up before 0.7.0 point at these: kept only for readers who had it.
     if not self.settings:readSetting("was_history_map") then return end
     for id, event in pairs({ historymap_open = "WhereaboutsOpen", historymap_list = "WhereaboutsList",
@@ -356,6 +383,8 @@ function Whereabouts:getBook()
     if self.book then return self.book end
     local dir, file = self:bookFile()
     if file then
+        local found, err = pcall(scanfile.bring, self.ui.document.file, dir)
+        if not found then logger.warn("Whereabouts: the scan was not looked for elsewhere:", err) end
         file = carry_over.file(dir .. OLD_SAVED_FILE, file)
         local D, problem, settings = bookstore.open(file)
         self.book = D
@@ -436,6 +465,8 @@ end
 
 function Whereabouts:onCloseDocument()
     self:aiStop(self.ai) -- cancels its request; a late reply is thrown away
+    local noted, why = pcall(self.sleepRemember, self)
+    if not noted then logger.warn("Whereabouts: the last book was not noted:", why) end
     self:saveBook()
     -- Only when the map was used, or a scanned book is not in My Atlas yet: nothing else
     -- is loaded just for this while closing.
@@ -569,6 +600,62 @@ end
 function Whereabouts:onWhereaboutsList()
     self:guarded("openList")
     return true
+end
+
+function Whereabouts:onWhereaboutsAtlas()
+    self:guarded("openCollection")
+    return true
+end
+
+function Whereabouts:onWhereaboutsGuard()
+    self:guarded("switchGuard")
+    return true
+end
+
+-- From a gesture, where no tick shows which way it went.
+function Whereabouts:switchGuard()
+    self:setGuard(not self:guardOn())
+    UIManager:show(require("ui/widget/notification"):new{
+        text = self:guardOn() and _("Spoiler Guard is on.") or _("Spoiler Guard is off."),
+    })
+end
+
+function Whereabouts:onWhereaboutsSync()
+    if self:syncOn() then self:guarded("syncNow")
+    else info(_("This device has no Coordinates yet. Set them up under Whereabouts → Settings → Coordinates.")) end
+    return true
+end
+
+-- The items to go through to the one with this id, wherever the reader's menu has it.
+local function menu_path(items, id, depth)
+    for _, item in ipairs(items) do
+        if item.id == id then return { item } end
+        if type(item.sub_item_table) == "table" and depth < 5 then
+            local path = menu_path(item.sub_item_table, id, depth + 1)
+            if path then table.insert(path, 1, item) return path end
+        end
+    end
+end
+
+-- KOReader's own menu, opened at Whereabouts: Back goes up as usual.
+function Whereabouts:onWhereaboutsMenu()
+    self:guarded("openMenu")
+    return true
+end
+
+function Whereabouts:openMenu()
+    local menu = self.ui.menu
+    if not menu.tab_item_table then menu:setUpdateItemTable() end
+    for tab, items in ipairs(menu.tab_item_table) do
+        local path = menu_path(items, "whereabouts", 1)
+        if path then
+            menu:onShowMenu(tab)
+            local shown = menu.menu_container[1]
+            for _, item in ipairs(path) do shown:onMenuSelect(item) end
+            return
+        end
+    end
+    menu:onShowMenu() -- the reader has taken Whereabouts out of the menu
 end
 
 -- The book map: what Gemini confirmed and the places the reader chose. With
@@ -1178,6 +1265,7 @@ require("whereabouts/ui_progress").install(Whereabouts)
 require("whereabouts/ui_scans").install(Whereabouts)
 require("whereabouts/ui_bookmap").install(Whereabouts)
 require("whereabouts/ui_sleep").install(Whereabouts)
+require("whereabouts/ui_here").install(Whereabouts)
 require("whereabouts/ui_poster").install(Whereabouts)
 require("whereabouts/ui_collection").install(Whereabouts)
 require("whereabouts/ui_sync").install(Whereabouts)
