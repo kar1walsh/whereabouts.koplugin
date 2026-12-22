@@ -515,8 +515,8 @@ end
 
 -- center nil: the map fits its pins. Only Show on Map passes a centre.
 -- opts: views, focus, home, fit_zoom, on_hold (see MapWidget), view (becomes self.view,
--- with the widget added) and, for a map that is not the book's (My Atlas), on_list and
--- on_card(pin): what the list button and a tap on a place do. Returns the widget, or nil when it could not open.
+-- with the widget added) and, for a map that is not the book's (My Atlas), on_list,
+-- on_shuffle and on_card(pin): what those buttons and a tap on a place do. Returns the widget, or nil when it could not open.
 function Whereabouts:showMap(pins, center, zoom, title, opts)
     opts = opts or {}
     local MapWidget = require("whereabouts/mapwidget")
@@ -537,6 +537,7 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             on_hold = opts.on_hold,
             on_list = opts.on_list or function() self:guarded("openList") end,
             list_always = opts.on_list ~= nil,
+            on_shuffle = opts.on_shuffle,
             on_maps = opts.on_maps,
             hide_pins = not opts.on_card and self.pins_hidden or false,
             on_pins_toggle = not opts.on_card and function(hidden) self.pins_hidden = hidden end or nil,

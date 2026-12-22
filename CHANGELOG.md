@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.5
+
+**My Atlas**
+- A new **shuffle** button (two crossing arrows) goes to a random place from your books, close up, with a card like the sleep screen's: the place, a quote and the book it is in. A place with no quote comes with its name and book.
+- Every place comes up once before any comes again. It picks from the places that Atlas Settings show.
+- Tap the card, or the button again, for another place. Drag the map, or tap beside the card, to put it away.
+
 ## 2.6.4
 
 **World map**
