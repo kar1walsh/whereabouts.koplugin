@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.6.4
+
+**World map**
+- **+** and **−** zoom in smaller steps: three taps now cover what one did. Pinching with two fingers still moves as far as before.
+- You can zoom in 4 times closer, which pulls apart places that are near each other, such as parts of a city. The closest zooms enlarge the most detailed map there is, so they show no more detail, and the map's own lettering gets large.
+- The first tap of **+** moves towards the book's places in a small step too, instead of jumping to them.
+
 ## 2.6.3
 
 **Scanning**
