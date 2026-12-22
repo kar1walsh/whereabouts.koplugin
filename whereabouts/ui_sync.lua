@@ -300,7 +300,8 @@ function M.install(Whereabouts)
 
     -- Brings the open book's map up to date. said: tell the reader how it went.
     -- closing: the book is about to close, so only what changed here is sent.
-    function Whereabouts:syncBook(said, closing)
+    -- after: called when this book is known to be up to date with the other devices.
+    function Whereabouts:syncBook(said, closing, after)
         if not self:syncOn() then return end
         if not M.online() then
             if said then info(NO_ANSWER) end
@@ -341,6 +342,8 @@ function M.install(Whereabouts)
             }, deps)
             if wait then UIManager:close(wait) end
             if type(conflict) == "function" then return conflict() end
+            -- Not when the others have a map that is no longer here.
+            if after and result and not conflict and (rec.rev == 0 or has_content(self:getBook())) then after() end
             if conflict == "newer" then
                 if said then info(_("This book's map comes from a newer Whereabouts. Update it on this device first.")) end
             elseif conflict then -- it could not come in now, and does the next time
@@ -444,12 +447,16 @@ function M.install(Whereabouts)
     -- When -------------------------------------------------------------------------------
 
     function Whereabouts:syncMeet()
-        if not self:syncOn() or not self.ui.document then return end
-        self:guarded("syncBook")
+        if not self.ui.document then return end
+        local function auto() self:guarded("autoScan", 5) end
+        if not self:syncOn() then return auto() end
+        -- Another device may have scanned the book already.
+        self:guarded("syncBook", false, false, auto)
         self:guarded("syncPlaces")
     end
 
     function Whereabouts:onReaderReady()
+        self:guarded("noteNewBook")
         self:oldScansSoon()
         UIManager:scheduleIn(2, function()
             if not self.ui.document then return end

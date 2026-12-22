@@ -67,6 +67,65 @@ function M.install(Whereabouts)
         return true
     end
 
+    -- Auto Scan -------------------------------------------------------------------
+
+    -- In the menu, under More Scans.
+    function Whereabouts:autoScanItem()
+        return {
+            text = _("Auto Scan"),
+            help_text = _("Scans a book by itself when you open it for the first time, in the background while you read. It sends the book's text to Google with your own Gemini API key, without asking, and uses your requests. Without Wi-Fi it waits until there is some. Books you have opened before are not scanned."),
+            checked_func = function() return self.settings:isTrue("auto_scan") end,
+            callback = function()
+                self.settings:saveSetting("auto_scan", not self.settings:isTrue("auto_scan"))
+                self.settings:flush()
+            end,
+        }
+    end
+
+    -- Notes that the open book is still to be scanned by itself, or no longer is. Not a
+    -- part of its map, so other devices never see it.
+    function Whereabouts:setScanDue(due)
+        self:getBook()
+        if not self.book_settings then return end
+        self.book_settings:saveSetting("scan_due", due or nil)
+        self.book_dirty = true
+        self:saveBook()
+    end
+
+    -- The book was just opened. KOReader has kept no page of a book that is new to it.
+    function Whereabouts:noteNewBook()
+        local kept = self.ui.doc_settings
+        if not self.settings:isTrue("auto_scan") or not self:chapters():supported()
+            or kept and (kept:readSetting("last_xpointer") or kept:readSetting("percent_finished")) then return end
+        self:setScanDue(true)
+    end
+
+    -- Scans the open book if that is due and nothing stands in the way; else it stays due.
+    -- Asks nothing. tries: left, for Wi-Fi that is on but not ready yet.
+    function Whereabouts:autoScan(tries)
+        if not self.settings:isTrue("auto_scan") or not self.ui.document or self.ai then return end
+        local D = self:getBook()
+        if not self.book_settings or not self.book_settings:isTrue("scan_due") or self:geminiKey() == "" then return end
+        local ok, linked, online = pcall(function()
+            local manager = require("ui/network/manager")
+            local linked = manager:isConnected()
+            return linked, linked and manager:isOnline()
+        end)
+        if not ok or not linked then return end
+        if not online then
+            if tries > 1 then UIManager:scheduleIn(3, function() self:guarded("autoScan", tries - 1) end) end
+            return
+        end
+        if not self:getPack(true) then return end
+        local n = self:chapters():count()
+        local todo, again = self:aiTodo(D, "book", n)
+        local done = again or not todo[1] and not self:aiUnchecked(D) or bookdata.list_changed(D, "ai", n)
+        D.scan_offered = true
+        self:setScanDue(false) -- a scan that fails is not tried at every opening
+        if done then return end
+        self:aiStart("book", todo, false, math.max(1, self:aiEstimate(D, todo).high), true)
+    end
+
     -- A scan is done: the reader says where to go. again: scans what was missed, or nil.
     function Whereabouts:scanDone(text, again)
         local rows = { {

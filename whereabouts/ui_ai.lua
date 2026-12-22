@@ -268,7 +268,8 @@ return {
             })
         end
 
-        function Whereabouts:aiStart(scope, todo, again, max)
+        -- auto: by itself (Auto Scan), so only a small line says so.
+        function Whereabouts:aiStart(scope, todo, again, max, auto)
             if self.ai or not self:chapters():supported() then return end
             local ok, waits, connected = pcall(function()
                 local manager = require("ui/network/manager")
@@ -300,7 +301,9 @@ return {
             self.ai = run
             self:scanPhase(run, "key")
             self:aiLater(run, 0.1, "aiCheckKey")
-            self:showProgress()
+            run.auto = auto
+            if not auto then return self:showProgress() end
+            UIManager:show(require("ui/widget/notification"):new{ text = _("Scanning this book for places…") })
         end
 
         -- Replaced by the specs.
