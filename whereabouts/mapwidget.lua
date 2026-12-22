@@ -34,11 +34,11 @@ local util = require("util")
 local Screen = Device.screen
 
 local WORLD_ZOOM = 2
-local HOME_ZOOM = 5 -- + goes at least this close to home: about a country
+local CLOSE_ZOOM = 5 -- from here on a country about fills the screen
 local ALWAYS_LABELLED = 3
 local COUNTRY_SIZE = { wide = 10, normal = 10, small = 7 } -- letters of the country names
--- Times this, one and two zooms past the closest map: that one is enlarged, its city names with it.
-local COUNTRY_GROWS = { 1.5, 2.2 }
+-- Times this for each zoom past the closest map, which is enlarged, its city names with it; no more than the last.
+local COUNTRY_GROWS, COUNTRY_MOST = 1.5, 2.2
 local FADE = 0.55 -- how far the world map fades behind the book's places (0: not, 1: to white)
 local CAPITAL = 0.72 -- height of a capital, of the size of the letters
 local SCALE_W, SCALE_SIZE = 110, 12 -- the longest line of the scale, and its letters
@@ -154,7 +154,7 @@ function MapWidget:_layout()
         self.map_bb = nil
     end
     self.map_h = map_h
-    -- Room for two full screens of tiles (overzoom parents share the cache) plus slack,
+    -- Room for two full screens of tiles plus slack,
     -- so redrawing or panning a little does not thrash the LRU.
     self.source:ensure_capacity(math.max(64,
         2 * tilesource.max_visible(self.map_w, self.map_h) + 16))
@@ -404,7 +404,7 @@ function MapWidget:_placeLabel(hit, boxes)
         -- touches it. Zoomed in, a little further is still the same area.
         local gap, aside = math.floor(h / 3), math.floor(w / 3)
         spots = { { left, top }, { left, sy - h }, { left, sy }, { left - aside, top }, { left + aside, top } }
-        if self.z >= HOME_ZOOM then
+        if self.z >= CLOSE_ZOOM then
             for _, step in ipairs({ -2, 2, -3, 3 }) do spots[#spots + 1] = { left, top + step * h } end
         end
         spots[#spots + 1] = { sx + gap, top }
@@ -436,7 +436,8 @@ local KEY = { capital = _("Capital"), city = _("City"), town = _("Town"), nature
 -- Country names, as atlases have them: bold capitals, so that they are not taken for
 -- the cities, which the map prints in small letters. Smaller than the book's places.
 function MapWidget:_countryGrows()
-    return COUNTRY_GROWS[self.z - (self.source.pack_max_zoom or self.z)] or 1
+    local past = self.z - (self.source.pack_max_zoom or self.z)
+    return past > 0 and math.min(COUNTRY_MOST, COUNTRY_GROWS ^ past) or 1
 end
 function MapWidget:_countryWidget(name, style)
     return TextWidget:new{ text = style == "wide" and spaced(name) or Utf8Proc.uppercase_dumb(name),
@@ -465,7 +466,8 @@ function MapWidget:_countryNames(left, top, boxes)
     for _i, hit in ipairs(self.hits) do
         if hit.label and hit.pin.symbol == "country" and hit.pin.place.country then skip[hit.pin.place.country] = true end
     end
-    local view = { left = left, top = top, w = self.map_w, h = self.map_h, z = self.z }
+    local base, grown = self.source:base_zoom(self.z)
+    local view = { left = left, top = top, w = self.map_w, h = self.map_h, z = self.z, base = base, grown = grown }
     local names, off = self.country_names:place(view, {
         boxes = boxes,
         skip = skip,
@@ -492,7 +494,19 @@ function MapWidget:_countryNames(left, top, boxes)
             return false
         end,
     })
-    for _i, o in ipairs(off) do bb:blitFrom(self.map_under, o.x, o.y, o.sx, o.sy, o.w, o.h) end
+    for _i, o in ipairs(off) do
+        if grown == 1 then
+            bb:blitFrom(self.map_under, o.x, o.y, o.sx, o.sy, o.sw, o.sh)
+        else
+            local part = Blitbuffer.new(o.sw, o.sh, Blitbuffer.TYPE_BB8)
+            part:blitFrom(self.map_under, 0, 0, o.sx, o.sy, o.sw, o.sh)
+            local x, y = math.floor(o.x), math.floor(o.y)
+            local w, h = math.ceil(o.x + o.w) - x, math.ceil(o.y + o.h) - y
+            part = require("ui/renderimage"):scaleBlitBuffer(part, w, h) -- frees part when it scales
+            bb:blitFrom(part, x, y, 0, 0, w, h)
+            part:free()
+        end
+    end
     for _i, n in ipairs(names) do
         n.x, n.y = n.x + pad, n.y - self.country_sizes[self:_countryGrows() .. n.style .. n.name][3]
     end
@@ -513,7 +527,7 @@ function MapWidget:_eachCopy(lon, lat, margin, fn)
     local world = geo.TILE * 2 ^ self.z
     sx = sx - math.floor((sx + margin) / world) * world -- leftmost copy not left of the screen
     while sx - margin < self.map_w do
-        fn(sx, sy)
+        fn(math.floor(sx + 0.5), sy)
         sx = sx + world
     end
 end
@@ -706,6 +720,28 @@ function MapWidget:_paintNote(bb, x, y)
     self.note_box = Geom:new{ x = left, y = top, w = w, h = h }
 end
 
+-- The map itself. The world map has a picture for each whole zoom, up to the closest it
+-- has: between them, and closer than that, the nearest one is painted small and enlarged.
+function MapWidget:_paintTiles(bb, left, top)
+    local source, w, h = self.source, self.map_w, self.map_h
+    local function tiles(to, x, y, tw, th, z)
+        for _, t in ipairs(tilesource.visible_tiles(x + tw / 2, y + th / 2, tw, th, z, self.wrap == false)) do
+            local tile = source:tile(z, t.x, t.y)
+            if tile then to:blitFrom(tile, t.dx, t.dy) end
+        end
+    end
+    local base, grown = source:base_zoom(self.z)
+    if grown == 1 then return tiles(bb, left, top, w, h, base) end
+    local x, y = math.floor(left / grown), math.floor(top / grown)
+    local sw, sh = math.ceil((left + w) / grown) + 1 - x, math.ceil((top + h) / grown) + 1 - y
+    local small = Blitbuffer.new(sw, sh, Blitbuffer.TYPE_BB8)
+    small:fill(Blitbuffer.COLOR_WHITE)
+    tiles(small, x, y, sw, sh, base)
+    local big = require("ui/renderimage"):scaleBlitBuffer(small, math.floor(sw * grown + 0.5), math.floor(sh * grown + 0.5)) -- frees small
+    bb:blitFrom(big, 0, 0, math.floor(left - x * grown + 0.5), math.floor(top - y * grown + 0.5), w, h)
+    big:free()
+end
+
 function MapWidget:_render()
     self:_sizeKey()
     if not self.map_bb then
@@ -714,13 +750,9 @@ function MapWidget:_render()
     local bb = self.map_bb
     bb:fill(Blitbuffer.COLOR_WHITE)
 
-    for _, t in ipairs(tilesource.visible_tiles(self.cx, self.cy, self.map_w, self.map_h, self.z, self.wrap == false)) do
-        local tile = self.source:tile(self.z, t.x, t.y)
-        if tile then bb:blitFrom(tile, t.dx, t.dy) end
-    end
-
     local left = math.floor(self.cx - self.map_w / 2)
     local top = math.floor(self.cy - self.map_h / 2)
+    self:_paintTiles(bb, left, top)
     local outer = self.pin_r + self.ring_w
 
     -- Screen position of each pin, every copy across the wrapped world that is on screen.
@@ -904,12 +936,16 @@ end
 
 -- Actions --------------------------------------------------------------------
 
+-- dz: in steps of the buttons.
 function MapWidget:zoomBy(dz)
-    dz = dz * (self.source.zoom_step or 1)
+    dz = dz * self.source.zoom_step
     -- Out to one whole world, not several side by side.
     local least = self.source.min_zoom
     while geo.TILE * 2 ^ (least + 1) <= math.max(self.map_w, self.map_h) do least = least + 1 end
-    local z = math.max(math.min(self.z, least), math.min(self.source.max_zoom, self.z + dz))
+    local z = self.z + dz
+    -- The world map keeps to its steps: three of them are a whole zoom, exactly.
+    if self.wrap ~= false then z = math.floor(z / self.source.zoom_step + 0.5) * self.source.zoom_step end
+    z = math.max(math.min(self.z, least), math.min(self.source.max_zoom, z))
     if z == self.z then return true end
     local f = 2 ^ (z - self.z)
     self.cx, self.cy, self.z = self.cx * f, self.cy * f, z
@@ -931,7 +967,7 @@ end
 -- The + button.
 function MapWidget:zoomIn()
     if not self.home or self.moved then return self:zoomBy(1) end
-    self:_setView(self.home.lon, self.home.lat, math.max(self.z + (self.source.zoom_step or 1), HOME_ZOOM))
+    self:_setView(self.home.lon, self.home.lat, self.z + self.source.zoom_step)
     self:_refresh()
     return true
 end
@@ -998,12 +1034,15 @@ function MapWidget:onSwipe(_, ges)
     return true
 end
 
+-- Two fingers move the world map three steps, a whole zoom: the quick way.
+function MapWidget:_pinchSteps() return self.wrap == false and 1 or 3 end
+
 function MapWidget:onPinch()
-    return self:zoomBy(-1)
+    return self:zoomBy(-self:_pinchSteps())
 end
 
 function MapWidget:onSpread()
-    return self:zoomBy(1)
+    return self:zoomBy(self:_pinchSteps())
 end
 
 function MapWidget:onHold(_, ges)

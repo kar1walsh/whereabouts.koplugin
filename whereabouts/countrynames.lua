@@ -87,7 +87,8 @@ local function clear_of(box, boxes)
     return true
 end
 
--- view = { left, top, w, h, z }: the screen's top left corner in world pixels.
+-- view = { left, top, w, h, z, base, grown }: the screen's top left corner in world pixels;
+--   the map on it is that of zoom base, times grown (z and 1 when not given).
 -- opts.measure(name, style) -> w, h: size of a name. style: "wide", with room between its
 --   letters; "normal"; "small", for a country with no room for more.
 -- opts.boxes: { x, y, w, h } on the screen to stay clear of.
@@ -95,7 +96,7 @@ end
 -- opts.names: { [ISO code] = name } for countries to go by another name ("Siam").
 -- opts.printed_at(box) -> bool: something is printed there; asked where the data has no names.
 -- Returns the names to draw, { name, code, x, y, w, h, style }, and the printed names to take off
--- the map, { x, y, w, h, sx, sy }: those of countries, which would be taken for cities, and
+-- the map, { x, y, w, h, sx, sy, sw, sh }: those of countries, which would be taken for cities, and
 -- a lesser city where a big country had no other room.
 function M:place(view, opts)
     local z, w, h = view.z, view.w, view.h
@@ -152,14 +153,15 @@ function M:place(view, opts)
     -- What to stay clear of: the caller's boxes and the cities on the map.
     local boxes, cities, off = {}, {}, {}
     for i, box in ipairs(opts.boxes or {}) do boxes[i] = box end
-    local printed = self:_printed(z)
+    local base, grown = view.base or z, view.grown or 1
+    local printed = self:_printed(base)
     for i, n in ipairs(printed or {}) do
-        local y = n.y - view.top
-        if y < h and y + n.h > 0 then
-            local x = n.x - view.left
-            x = x - floor((x + n.w) / world) * world
+        local y, nw, nh = n.y * grown - view.top, n.w * grown, n.h * grown
+        if y < h and y + nh > 0 then
+            local x = n.x * grown - view.left
+            x = x - floor((x + nw) / world) * world
             while x < w do
-                local box = { x = x, y = y, w = n.w, h = n.h, sx = n.sx, sy = n.sy, rank = i / #printed }
+                local box = { x = x, y = y, w = nw, h = nh, sx = n.sx, sy = n.sy, sw = n.w, sh = n.h, rank = i / #printed }
                 local list = n.id == 0 and cities or off
                 list[#list + 1] = box
                 x = x + world
@@ -293,7 +295,7 @@ function M:place(view, opts)
             local box, style
             local name = opts.names and opts.names[c[2]] or c[1]
             for _, try in ipairs({ { "wide" }, { "normal" }, { "small" }, { "normal", true }, { "small", true } }) do
-                if not try[2] or z <= self.data.sheet_zoom then
+                if not try[2] or base <= self.data.sheet_zoom then
                     style = try[1]
                     box = find(s, name, style, try[2])
                     if box then break end

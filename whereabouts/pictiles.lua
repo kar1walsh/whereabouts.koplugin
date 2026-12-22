@@ -75,6 +75,9 @@ function P:_load(z, x, y)
     return r and self.make_tile(self.picture, r) or nil
 end
 
+-- Every zoom is made from the picture itself.
+function P:base_zoom(z) return z, 1 end
+
 -- Frees the tiles and the picture.
 function P:free()
     self:clear()
