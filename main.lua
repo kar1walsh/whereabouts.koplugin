@@ -145,7 +145,7 @@ function Whereabouts:menuItems()
     return {
         entry(_("Open Map"), function() self:onWhereaboutsOpen() end),
         scan("book"),
-        { text = _("More Scans"), sub_item_table = { scan("offline"), scan("chapter"), scan("offline_chapter") } },
+        { text = _("More Scans"), sub_item_table = { scan("offline"), scan("chapter"), scan("offline_chapter"), self:autoScanItem() } },
         {
             text = _("Spoiler Guard"),
             help_text = _("Hides places you haven't reached yet. On for fiction and off for history, until you change it for a book."),
@@ -464,6 +464,7 @@ function Whereabouts:closePack()
 end
 
 function Whereabouts:onCloseDocument()
+    if self.ai and self.ai.auto then self:guarded("setScanDue", true) end -- goes on the next time
     self:aiStop(self.ai) -- cancels its request; a late reply is thrown away
     local noted, why = pcall(self.sleepRemember, self)
     if not noted then logger.warn("Whereabouts: the last book was not noted:", why) end

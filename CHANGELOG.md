@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.6.3
+
+**Scanning**
+- **Auto Scan**, under **More Scans**, scans each new book by itself the first time you open it, in the background while you read. It is off until you turn it on.
+- It sends the book's text to Google with your own API key, without asking first, and uses your requests.
+- Books you opened before are not scanned by themselves.
+- Without Wi-Fi it waits. If you close the book before the end, it goes on the next time you open it. If you stop the scan, or it fails, it does not start again by itself.
+- With Coordinates, it first checks whether another of your devices has scanned the book.
+
 ## 2.6.2
 
 **My Atlas**
