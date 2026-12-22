@@ -81,6 +81,7 @@ local MapWidget = InputContainer:extend{
     on_hold = nil,
     on_list = nil, -- the list button: only with views, unless
     list_always = false,
+    on_shuffle = nil, -- the shuffle button: goes to another place, with a card (see goTo)
     hide_pins = false, -- the reader has hidden the places to see the map's own names
     on_pins_toggle = nil, -- (hidden) after the reader hides or shows them
     fade_switch = true, -- false: the reader wants no Fade Map switch
@@ -187,6 +188,7 @@ function MapWidget:_bar()
     local left = { { icon = "target", callback = function() self:fitAll() end } }
     if self.on_maps then table.insert(left, 1, { icon = "maps", callback = self.on_maps }) end
     if (self.views or self.list_always) and self.on_list then left[#left + 1] = { icon = "list", callback = self.on_list } end
+    if self.on_shuffle then left[#left + 1] = { icon = "shuffle", callback = self.on_shuffle } end
     local right = {
         { icon = "minus", callback = function() self:zoomBy(-1) end },
         { icon = "plus", callback = function() self:zoomIn() end },
@@ -625,7 +627,7 @@ end
 -- flat map stretches towards the poles). nil for a book's own map, where no scale is
 -- known, and when the reader has turned it off.
 function MapWidget:_scale()
-    if self.wrap == false or self.scale == false then return nil end
+    if self.wrap == false or self.scale == false or self.card then return nil end -- the card needs its room
     local _lon, lat = geo.unproject(self.cx, self.cy, self.z)
     local px = 1 / geo.km_per_px(lat, self.z)
     local longest = Screen:scaleBySize(SCALE_W)
@@ -864,6 +866,7 @@ function MapWidget:_render()
         b.paint(bb)
         if b.free then b.free() end
     end
+    self.card_box = self.card and require("whereabouts/mapcard").paint(bb, self.card, self.map_w, self.map_h, Screen:scaleBySize(12))
 end
 
 -- Hides the places, or shows them again.
@@ -954,14 +957,21 @@ function MapWidget:zoomBy(dz)
     return true
 end
 
--- Centres the map on a place, close enough to see what is around it.
+-- Centres the map on a place, close enough to see what is around it. card: what to say
+-- about it at the bottom (see mapcard), until the reader moves on.
 local GO_ZOOM = { country = 4, region = 5, water = 5 }
-function MapWidget:goTo(place, symbol)
+function MapWidget:goTo(place, symbol, card)
     self.first = place.key
+    self.card, self.stand_out = card, card and place.key or nil
+    if card then self.hide_pins = false end
     self:_setPins(self.pins)
     self:_setView(place.lon, place.lat, GO_ZOOM[symbol] or 6)
     self.moved = true
     self:_refresh()
+end
+
+function MapWidget:_dropCard()
+    if self.card then self.card, self.stand_out = nil, nil end
 end
 
 -- The + button.
@@ -974,6 +984,7 @@ end
 
 -- The target button: where the map opens, or when it is there already, every pin.
 function MapWidget:fitAll()
+    self:_dropCard()
     local x, y, z = self.cx, self.cy, self.z
     if self.source.whole_view then self:_fitView()
     elseif self.focus then self:_fitPins(self.focus, self.fit_zoom) end
@@ -1026,6 +1037,7 @@ MapWidget.onScreenResize = MapWidget.onSetRotationMode
 function MapWidget:onSwipe(_, ges)
     -- Drag the map with the finger: the view moves against the swipe vector.
     self.moved = true
+    self:_dropCard()
     local end_pos = ges.end_pos or ges.pos
     self.cx = self.cx - (end_pos.x - ges.pos.x)
     self.cy = self.cy - (end_pos.y - ges.pos.y)
@@ -1073,6 +1085,13 @@ function MapWidget:onTapKey(_, ges)
 end
 
 function MapWidget:onTap(_, ges)
+    -- A tap on the card goes on to another place; one beside it takes it away.
+    local card = self.card and self.card_box
+    if card and self.on_shuffle and ges.pos.x >= card.x and ges.pos.x < card.x + card.w
+        and ges.pos.y >= card.y and ges.pos.y < card.y + card.h then
+        self.on_shuffle()
+        return true
+    end
     local best, best_d2
     local limit2 = self.hit_r * self.hit_r
     for _, h in ipairs(self.hits or {}) do
@@ -1086,7 +1105,11 @@ function MapWidget:onTap(_, ges)
         end
         if d2 <= limit2 and (not best_d2 or d2 < best_d2) then best, best_d2 = h, d2 end
     end
-    if best and self.on_pin_tap then self.on_pin_tap(best.pin, best.others) end
+    if best and self.on_pin_tap then self.on_pin_tap(best.pin, best.others)
+    elseif card then
+        self:_dropCard()
+        self:_refresh()
+    end
     return true
 end
 

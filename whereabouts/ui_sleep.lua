@@ -26,7 +26,6 @@ local bookmap = require("whereabouts/bookmap")
 local collection = require("whereabouts/collection")
 local viewmodel = require("whereabouts/viewmodel")
 
-local SOLID = 0.85 -- how much of the map the box on it hides
 local STRIP, QUOTED = 0.15, 0.21 -- (with a line of the book) share of the screen's height for the cover, title, chapter and progress
 
 local M = {}
@@ -195,64 +194,18 @@ function M.install(Whereabouts)
 
     -- What to say about a place of the atlas: { name and country, a line of a book that
     -- names it (or false), that book and how many more }. Without a line, or with
-    -- quotes turned off, the book that names it most.
-    function Whereabouts:atlasCaption(pin)
+    -- quotes turned off, the book that names it most. quotes: nil for as the sleep screen has it.
+    function Whereabouts:atlasCaption(pin, quotes)
         local country = pin.symbol ~= "country" and pin.place.country_name
         local name = pin.label .. (country and country ~= "" and country ~= pin.label and ", " .. country or "")
         local from = pin.books[1]
-        local quotes = self:sleepQuotes()
+        if quotes == nil then quotes = self:sleepQuotes() end
         for _i, b in ipairs(pin.books) do
             if quotes and b.quote then from = b break end
         end
         local more, title = #pin.books - 1, from.title or "?"
         if more > 0 then title = T(N_("%2 and 1 more book", "%2 and %1 more books", more), more, title) end
         return { name, quotes and from.quote or false, title }
-    end
-
-    -- The box on the map: caption is a text or what atlasCaption gives.
-    local function paint_caption(bb, caption, w, map_h, pad)
-        local Blitbuffer = require("ffi/blitbuffer")
-        local Font, TextWidget = require("ui/font"), require("ui/widget/textwidget")
-        local Screen, room = Device.screen, w - 4 * pad
-        if type(caption) == "string" then caption = { false, false, caption } end
-        local parts, cw, ch = {}, 0, 0
-        local function add(widget)
-            local size = widget:getSize()
-            parts[#parts + 1], cw, ch = { widget = widget, w = size.w, h = size.h }, math.max(cw, size.w), ch + size.h
-        end
-        if caption[1] then add(TextWidget:new{ text = caption[1], face = Font:getFace("cfont", 17), bold = true, max_width = room }) end
-        if caption[2] then
-            local face, text = Font:getFace("noto/NotoSans-Italic.ttf", 14), "“" .. caption[2] .. "”"
-            local one = TextWidget:new{ text = text, face = face }
-            if one:getSize().w <= room then add(one)
-            else
-                one:free()
-                add(require("ui/widget/textboxwidget"):new{ text = text, face = face, width = room, alignment = "center",
-                    line_height = 0.15 })
-            end
-        end
-        add(TextWidget:new{ text = caption[3], face = Font:getFace("cfont", 15), max_width = room })
-        local edge = Screen:scaleBySize(6)
-        local bw, bh = cw + 2 * pad, ch + 2 * edge
-        local bx, by = math.floor((w - bw) / 2), map_h - bh - pad
-        -- The map shows through a little: white is laid over it, not put in its place.
-        local card = Blitbuffer.new(bw, bh, bb:getType())
-        card:blitFrom(bb, 0, 0, bx, by, bw, bh)
-        card:paintRoundedRect(0, 0, bw, bh, Blitbuffer.COLOR_WHITE, edge)
-        bb:addblitFrom(card, bx, by, 0, 0, bw, bh, SOLID)
-        card:free()
-        bb:paintBorder(bx, by, bw, bh, Screen:scaleBySize(1), Blitbuffer.COLOR_BLACK, edge)
-        -- Text of more lines comes with a white ground of its own, so only its ink is put on.
-        local ink, y = Blitbuffer.new(bw, ch, Blitbuffer.TYPE_BB8), 0
-        ink:fill(Blitbuffer.COLOR_WHITE)
-        for _i, p in ipairs(parts) do
-            p.widget:paintTo(ink, math.floor((bw - p.w) / 2), y)
-            p.widget:free()
-            y = y + p.h
-        end
-        ink:invertRect(0, 0, bw, ch)
-        bb:colorblitFrom(ink, bx, by + edge, 0, 0, bw, ch, Blitbuffer.COLOR_BLACK)
-        ink:free()
     end
 
     -- Runs fn, which draws one of the book's maps. An open map keeps its own picture: a
@@ -368,7 +321,7 @@ function M.install(Whereabouts)
         map:free()
 
         local pad = Screen:scaleBySize(12)
-        if caption then paint_caption(bb, caption, w, map_h, pad) end
+        if caption then require("whereabouts/mapcard").paint(bb, caption, w, map_h, pad) end
         local line = Screen:scaleBySize(2)
         bb:paintRect(0, map_h, w, line, Blitbuffer.COLOR_BLACK)
         local x, top, inner = pad, map_h + line + pad, strip_h - line - 2 * pad

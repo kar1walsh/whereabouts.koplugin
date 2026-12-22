@@ -248,14 +248,34 @@ function M.install(Whereabouts)
             })
             return
         end
-        local widget = self:showMap(pins, nil, nil, _("My Atlas"), {
+        local widget
+        widget = self:showMap(pins, nil, nil, _("My Atlas"), {
             view = { kind = "atlas" },
             on_list = function() self:guarded("openCollectionList", pins) end,
             on_card = function(pin) self:showCollected(pin) end,
+            on_shuffle = function() self:guarded("shufflePlaces", widget, pins) end,
         })
         if widget then
             widget:say({ text = self:atlasSize(#pins, n) })
         end
+    end
+
+    -- Goes to one of the places, close up, with a line of a book that names it. In no order,
+    -- but every one comes once before any comes again.
+    function Whereabouts:shufflePlaces(widget, pins)
+        local left = widget.to_come
+        if not left or #left == 0 then
+            left = {}
+            for i, pin in ipairs(pins) do left[i] = pin end
+            widget.to_come = left
+        end
+        local i = math.random(#left)
+        -- Not the one on the screen again, when all have been.
+        if left[i] == widget.shown and #left > 1 then i = i % #left + 1 end
+        local pin = table.remove(left, i)
+        widget.shown = pin
+        widget:say(nil)
+        widget:goTo(pin.place, pin.symbol, self:atlasCaption(pin, true))
     end
 
     -- A place of the atlas: where it is, and the books it is in.

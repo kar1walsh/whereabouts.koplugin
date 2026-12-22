@@ -76,6 +76,22 @@ function icons.maps(bb, x, y, r, w)
     bb:paintRect(x + r - w, y - r, w, 2 * r - math.floor(r / 4), BLACK)
 end
 
+-- Two arrows to the right that change places.
+function icons.shuffle(bb, x, y, r, w)
+    local half, rise, head = math.floor(w / 2), math.floor(r * 0.55), math.floor(r * 0.45)
+    local bend, tip = math.floor(r * 0.5), x + r
+    for _i, way in ipairs({ -1, 1 }) do
+        bb:paintRect(x - r, y + way * rise - half, r - bend, w, BLACK)
+        for i = -bend, bend do
+            bb:paintRect(x + i - half, y - math.floor(way * rise * i / bend + 0.5) - half, w, w, BLACK)
+        end
+        bb:paintRect(x + bend, y - way * rise - half, tip - x - bend, w, BLACK)
+        for i = 0, head do
+            bb:paintRect(tip - i, y - way * rise - i, half + 1, 2 * i + 1, BLACK)
+        end
+    end
+end
+
 function icons.cross(bb, x, y, r, w)
     r = math.floor(r * 0.8)
     local half = math.floor(w * 0.7)
