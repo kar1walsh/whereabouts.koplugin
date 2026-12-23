@@ -43,7 +43,7 @@ local PICK_MAX = 8
 
 local Whereabouts = WidgetContainer:extend{
     name = "whereabouts",
-    is_doc_only = true,
+    is_doc_only = false, -- KOReader's home screen gets ui_home's instead: see the end
 }
 
 function Whereabouts:init()
@@ -64,6 +64,7 @@ end
 
 function Whereabouts:onDispatcherRegisterActions()
     -- These action IDs must never change: readers' saved gestures point at them.
+    require("whereabouts/ui_home").actions()
     Dispatcher:registerAction("whereabouts_open", {
         category = "none",
         event = "WhereaboutsOpen",
@@ -80,12 +81,6 @@ function Whereabouts:onDispatcherRegisterActions()
         category = "none",
         event = "WhereaboutsMenu",
         title = _("Whereabouts: Open Menu"),
-        reader = true,
-    })
-    Dispatcher:registerAction("whereabouts_atlas", {
-        category = "none",
-        event = "WhereaboutsAtlas",
-        title = _("Whereabouts: My Atlas"),
         reader = true,
     })
     Dispatcher:registerAction("whereabouts_guard", {
@@ -1271,5 +1266,7 @@ require("whereabouts/ui_here").install(Whereabouts)
 require("whereabouts/ui_poster").install(Whereabouts)
 require("whereabouts/ui_collection").install(Whereabouts)
 require("whereabouts/ui_sync").install(Whereabouts)
+require("whereabouts/ui_syncall").install(Whereabouts)
+require("whereabouts/ui_home").install(Whereabouts)
 
 return Whereabouts

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.7.0
+
+**Coordinates**
+- **Sync All Books** syncs the maps of every book on the device at once, instead of one book at a time as you open them. With no book open, it is under **Tools → Whereabouts** in KOReader's main menu; in a book, under **Settings → Coordinates**. There is a gesture for it too.
+- It runs in the background, so you can keep reading, and open or close books. Choose it again to see how far it is or to stop it. If Wi-Fi goes, it waits and carries on when Wi-Fi is back.
+- Books you haven't opened yet get their maps too, and KOReader still shows them as new.
+- When a map was changed on two devices, the question which one to keep now says whether each is **Pinned** (Gemini has scanned the book) or **Unpinned**, and counts only the places the map shows.
+- Fixed: a map copied onto a device by hand, or the map of a book that was deleted and put back, was not synced.
+
+**My Atlas**
+- **My Atlas** also opens without a book, under **Tools → Whereabouts** in KOReader's main menu.
+
 ## 2.6.5
 
 **My Atlas**
