@@ -142,16 +142,25 @@ function syncbox.pack_book(D, check)
     return out
 end
 
--- Whether two books, as sent, say the same: a table with nothing in it is as none at all.
-function syncbox.same(a, b)
+-- What a book says: a table with nothing in it is as none at all. without: names of what
+-- does not count.
+local function text(D, without)
     local function some(t)
         if type(t) ~= "table" then return t end
         local out = {}
-        for k, v in pairs(t) do out[k] = some(v) end
+        for k, v in pairs(t) do if not (without and without[k]) then out[k] = some(v) end end
         return next(out) ~= nil and out or nil
     end
-    return syncbox.write(some(a) or {}) == syncbox.write(some(b) or {})
+    return syncbox.write(some(D) or {})
 end
+
+-- Whether two books, as sent, say the same.
+function syncbox.same(a, b) return text(a) == text(b) end
+
+-- What a book says that others are told, sent or not. The passages are not in it: each
+-- device finds them, and where they end, by itself.
+local OWN = { quote = true, quote_is = true, quote_off = true, pack_version = true, report = true }
+function syncbox.gist(D) return text(D, OWN) end
 
 local function evened(text) return (text:gsub("\194\160", " "):gsub("[ \t-\r]+", " ")) end
 

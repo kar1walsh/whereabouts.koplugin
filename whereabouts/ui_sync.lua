@@ -15,6 +15,7 @@ local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("luasettings")
 local UIManager = require("ui/uimanager")
 local time = require("ui/time")
+local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local T = require("ffi/util").template
 local _ = require("gettext")
@@ -24,9 +25,10 @@ local bookdata = require("whereabouts/bookdata")
 local bookmap = require("whereabouts/bookmap")
 local collection = require("whereabouts/collection")
 local syncbox = require("whereabouts/syncbox")
+local viewmodel = require("whereabouts/viewmodel")
 
 -- The server's address; nil: Coordinates is not offered.
-local M = { URL = "https://whereabouts-sync.kar1walshkindle.workers.dev", POLL = 0.2, WAIT = 30, TURN = 100 }
+local M = { URL = "https://whereabouts-sync.kar1walshkindle.workers.dev", POLL = 0.2, WAIT = 30, TURN = 100, BETWEEN = "between" }
 
 local FILE = "/whereabouts_sync.lua"
 local HELLO, PLACES = "hello", "places"
@@ -107,14 +109,23 @@ local jobs, running = {}, false
 local function step()
     local job = jobs[1]
     if not job then running = false return end
-    local ok, err = coroutine.resume(job)
-    if not ok then logger.warn("Whereabouts: Coordinates failed:", err) end
-    if coroutine.status(job) == "dead" then table.remove(jobs, 1) end
-    if jobs[1] then UIManager:scheduleIn(M.POLL, step) else running = false end
+    local ok, said = coroutine.resume(job.co)
+    if not ok then
+        logger.warn("Whereabouts: Coordinates failed:", said)
+        if job.failed then job.failed() end
+    end
+    if coroutine.status(job.co) == "dead" then table.remove(jobs, 1)
+    -- A long one lets the others go first where nothing of it is half done.
+    elseif said == M.BETWEEN and jobs[2] then
+        table.remove(jobs, 1)
+        jobs[#jobs + 1] = job
+    end
+    if jobs[1] then UIManager:scheduleIn(jobs[1].poll and jobs[1].poll() or M.POLL, step) else running = false end
 end
 
-local function run(fn)
-    jobs[#jobs + 1] = coroutine.create(fn)
+-- failed: called when fn ends with an error. poll(): the seconds until it goes on.
+local function run(fn, failed, poll)
+    jobs[#jobs + 1] = { co = coroutine.create(fn), failed = failed, poll = poll }
     if not running then
         running = true
         UIManager:scheduleIn(M.POLL, step)
@@ -143,17 +154,19 @@ end
 
 -- Brings one item up to date. o: id; mine() -> what to send, or nil when there is
 -- nothing; take(theirs, rev): puts in what came, returns what to send back, if
--- anything. Returns "sent", "same", "came", "none" or nil (no answer, or not understood).
+-- anything; later: the caller saves. Returns "sent", "same", "came", "none" or nil (no answer, or not understood).
+-- o.fresh: what is there is asked for even when it is what this device had last.
 local function exchange(C, o, deps)
     local item = syncbox.item(C.keys, o.id, deps)
     local result
-    for _i = 1, 2 do
+    for i = 1, 2 do
         local rec = C.items[item] or { rev = 0, dirty = true }
         C.items[item] = rec
-        local status, rev, box = ask(C.keys, "GET", "/v1/item/" .. item, rec.rev)
+        local fresh = i == 1 and o.fresh
+        local status, rev, box = ask(C.keys, "GET", "/v1/item/" .. item, fresh and 0 or rec.rev)
         if not status then return nil end
         local send, base = nil, rec.rev
-        if status == 200 and rev ~= rec.rev then
+        if status == 200 and (fresh or rev ~= rec.rev) then
             local theirs = syncbox.open(C.keys, item, box, in_turns(deps))
             if not theirs then
                 logger.warn("Whereabouts: Coordinates: what came could not be opened")
@@ -183,7 +196,7 @@ local function exchange(C, o, deps)
             break
         elseif status ~= 409 then return nil end
     end
-    if group() == C then save() end
+    if group() == C and not o.later then save() end
     return result
 end
 
@@ -196,11 +209,59 @@ local function has_content(D)
     return false
 end
 
-local function count(D)
-    local n = 0
-    for _k in pairs(D.places or {}) do n = n + 1 end
-    return T(N_("1 place", "%1 places", n), n)
+-- A map can change without this plugin: a scan is copied on over a cable, or the book is
+-- deleted and put back. So of a map that is the same as on the other devices its file and
+-- a check of what it says are kept (rec.file, rec.sum).
+local function stamp(path)
+    local a = path and lfs.attributes(path)
+    return a and a.mode == "file" and a.size .. " " .. a.modification or nil
 end
+
+local function sum(D, deps)
+    local s = syncbox.gist(D)
+    if deps.rest then deps.rest() end
+    return #s .. " " .. deps.check(s)
+end
+
+-- D: the map that is now the same everywhere, in the file at path.
+local function in_step(rec, path, D, deps)
+    if rec.dirty or rec.rev == 0 then return end
+    rec.sum = sum(D, deps)
+    rec.file = stamp(path)
+end
+
+-- Before an exchange: marks a map that was changed that way as one to be sent. book(): its
+-- data. True when what the others have must be looked at: there is no map here any more, or
+-- it was last the same before the check was kept.
+local function look(rec, path, book, deps)
+    if rec.rev == 0 then return false end
+    local at = stamp(path)
+    if not rec.dirty and at and at == rec.file then return false end
+    local D = book()
+    if not D then return false end
+    -- Also when it was opened, and saved with nothing in it, before the map could come back.
+    if not has_content(D) then return true end
+    if rec.dirty then return false end
+    if not rec.sum then return true end
+    if sum(D, deps) == rec.sum then rec.file = at else rec.dirty = true end
+    return false
+end
+
+-- What a book's map has, for choosing between two: whether Gemini has scanned the book
+-- ("Pinned") and how many places it shows. An offline scan's places are not shown, so not
+-- counted, where Gemini has scanned the chapter.
+local function describe(D)
+    D = bookdata.migrate(D)
+    local done, all = bookdata.ai_done(D), (D.ai or {}).chapters
+    local by = done == 0 and _("Unpinned")
+        or all and done < all and T(_("Pinned, %1 of %2 chapters"), done, all) or _("Pinned")
+    local n = #viewmodel.book_map(D, { guard = false, offline = true, on_map = true })
+    return by .. ", " .. T(N_("1 place", "%1 places", n), n)
+end
+
+-- For ui_syncall.lua.
+M.inner = { describe = describe, look = look, in_step = in_step, sum = sum, group = group, save = save, run = run, exchange = exchange, has_content = has_content, in_turns = in_turns,
+    connecting = connecting, info = info, NO_ANSWER = NO_ANSWER }
 
 function M.install(Whereabouts)
 
@@ -301,7 +362,9 @@ function M.install(Whereabouts)
     -- Brings the open book's map up to date. said: tell the reader how it went.
     -- closing: the book is about to close, so only what changed here is sent.
     -- after: called when this book is known to be up to date with the other devices.
-    function Whereabouts:syncBook(said, closing, after)
+    -- done(result): called at the end, with exchange's result, "asked" (the reader, which map
+    -- to keep), "newer" or "later" (it could not come in now). Returns whether it will be.
+    function Whereabouts:syncBook(said, closing, after, done)
         if not self:syncOn() then return end
         if not M.online() then
             if said then info(NO_ANSWER) end
@@ -319,28 +382,47 @@ function M.install(Whereabouts)
         run(function()
             if group() ~= C then
                 if wait then UIManager:close(wait) end
+                if done then done() end
                 return
             end
-            local conflict
+            local conflict, settled
+            local path = self.book_settings and self.book_settings.file
+            local slowly = in_turns(deps)
+            local function mine()
+                settled = D
+                return has_content(D) and { v = bookdata.VERSION, D = syncbox.pack_book(D, deps.check) } or nil
+            end
             local result = exchange(C, {
                 id = id,
-                mine = function() return has_content(D) and { v = bookdata.VERSION, D = syncbox.pack_book(D, deps.check) } or nil end,
+                later = true,
+                fresh = self.book == D and look(rec, path, function() return D end, slowly),
+                mine = mine,
                 take = function(theirs, rev, item)
                     if type(theirs.D) ~= "table" or type(theirs.v) ~= "number" then return nil end
                     if theirs.v > bookdata.VERSION then conflict = "newer" return nil end
                     if self.book ~= D or self.ai then conflict = "later" return nil end
                     local ours = has_content(D) and syncbox.pack_book(D, deps.check)
                     if ours and syncbox.same(ours, theirs.D) then
-                        item.rev, item.dirty = rev, nil
+                        item.rev, item.dirty, settled = rev, nil, D
+                    elseif ours and not item.dirty and rev == item.rev then
+                        -- They have what this device had.
+                        if sum(theirs.D, slowly) ~= sum(D, slowly) then return mine() end
+                        settled = D
                     elseif ours and item.dirty then
                         conflict = function() self:syncChoose(D, theirs.D, rev, item) end
                     elseif self:syncTake(theirs.D, D, item) then
                         item.rev, item.dirty = rev, nil
+                        settled = self.book
                     else conflict = "later" end
                     return nil
                 end,
             }, deps)
+            if result and group() == C then
+                if settled then in_step(rec, path, settled, slowly) end
+                save()
+            end
             if wait then UIManager:close(wait) end
+            if done then done(result and (type(conflict) == "function" and "asked" or conflict or result)) end
             if type(conflict) == "function" then return conflict() end
             -- Not when the others have a map that is no longer here.
             if after and result and not conflict and (rec.rev == 0 or has_content(self:getBook())) then after() end
@@ -364,7 +446,8 @@ function M.install(Whereabouts)
                         or result == "sent" and _("Synced. This book's map was sent.") or _("Synced. This book's map is up to date."), 3)
                 end
             end
-        end)
+        end, done)
+        return true
     end
 
     -- Changed on two devices since they last met: the reader says which one stays.
@@ -380,16 +463,17 @@ function M.install(Whereabouts)
             end } }
         end
         dialog = ButtonDialog:new{
-            title = _("This book's map was changed on two devices. Which one do you want to keep?"),
+            title = _("This book's map was changed on two devices. Which one do you want to keep?") .. "\n\n"
+                .. T(_("This device: %1"), describe(D)) .. "\n" .. T(_("The other device: %1"), describe(theirs)),
             buttons = {
-                keep(T(_("This Device (%1)"), count(D)), function()
+                keep(_("This Device"), function()
                     item.rev, item.dirty = rev, true
                     save()
                     self:syncBook()
                 end),
-                keep(T(_("The Other Device (%1)"), count(theirs)), function()
+                keep(_("The Other Device"), function()
                     if self:syncTake(theirs, D) then
-                        item.rev, item.dirty = rev, nil
+                        item.rev, item.dirty, item.sum, item.file = rev, nil, nil, nil
                         save()
                     end
                 end),
@@ -400,31 +484,35 @@ function M.install(Whereabouts)
         UIManager:show(dialog)
     end
 
-    -- My Atlas: every device ends up with all the books of both.
+    -- My Atlas: every device ends up with all the books of both. From inside a job; as
+    -- exchange returns.
+    function Whereabouts:exchangePlaces(C, deps)
+        local function shared()
+            local out = {}
+            for id, b in pairs(self:collectedBooks()) do if not id:find("/", 1, true) then out[id] = b end end
+            return collection.without_quotes(out)
+        end
+        return exchange(C, {
+            id = PLACES,
+            mine = function() local b = shared() return next(b) and { v = 1, books = b } or nil end,
+            take = function(theirs, rev, item)
+                if type(theirs.books) ~= "table" or theirs.v ~= 1 then return nil end
+                local ours = self:collectedBooks()
+                if collection.merge(ours, theirs.books, item.mine or item.dirty) then self:saveCollected(ours) end
+                item.rev = rev
+                local all = shared()
+                if syncbox.write(all) ~= syncbox.write(theirs.books) then return { v = 1, books = all } end
+                item.dirty, item.mine = nil, nil
+                return nil
+            end,
+        }, deps)
+    end
+
     function Whereabouts:syncPlaces()
         if not self:syncOn() or not M.online() then return end
         local C, deps = group(), M.deps()
         run(function()
-            if group() ~= C then return end
-            local function shared()
-                local out = {}
-                for id, b in pairs(self:collectedBooks()) do if not id:find("/", 1, true) then out[id] = b end end
-                return collection.without_quotes(out)
-            end
-            exchange(C, {
-                id = PLACES,
-                mine = function() local b = shared() return next(b) and { v = 1, books = b } or nil end,
-                take = function(theirs, rev, item)
-                    if type(theirs.books) ~= "table" or theirs.v ~= 1 then return nil end
-                    local ours = self:collectedBooks()
-                    if collection.merge(ours, theirs.books, item.mine or item.dirty) then self:saveCollected(ours) end
-                    item.rev = rev
-                    local all = shared()
-                    if syncbox.write(all) ~= syncbox.write(theirs.books) then return { v = 1, books = all } end
-                    item.dirty, item.mine = nil, nil
-                    return nil
-                end,
-            }, deps)
+            if group() == C then self:exchangePlaces(C, deps) end
         end)
     end
 
@@ -456,6 +544,7 @@ function M.install(Whereabouts)
     end
 
     function Whereabouts:onReaderReady()
+        if M.on_open then M.on_open(self) end
         self:guarded("noteNewBook")
         self:oldScansSoon()
         UIManager:scheduleIn(2, function()
@@ -465,11 +554,14 @@ function M.install(Whereabouts)
         end)
     end
 
-    function Whereabouts:onNetworkConnected() self:syncMeet() end
+    function Whereabouts:onNetworkConnected()
+        self:syncMeet()
+        if M.on_network then M.on_network() end
+    end
 
     -- Menu -------------------------------------------------------------------------------
 
-    local ABOUT = _("Coordinates are a code that keeps your books' maps the same on all your devices, so each book is scanned only once. My Atlas is shared too.\n\nWhat is sent: the places, your changes and your choice of maps, locked with your Coordinates, which only your devices have. The book's text and your Gemini key are never sent.\n\nIt works by itself whenever Wi-Fi is already on: when you open or close a book, and soon after you change its map. Sync Coordinates does it at once. The book must be the same file on each device.")
+    local ABOUT = _("Coordinates are a code that keeps your books' maps the same on all your devices, so each book is scanned only once. My Atlas is shared too.\n\nWhat is sent: the places, your changes and your choice of maps, locked with your Coordinates, which only your devices have. The book's text and your Gemini key are never sent.\n\nIt works by itself whenever Wi-Fi is already on: when you open or close a book, and soon after you change its map. Sync Coordinates does it at once, and Sync All Books does it for every book on this device. The book must be the same file on each device.")
 
     local NOW = _("Sends what changed here and brings what changed on your other devices: this book's map and My Atlas.")
 
@@ -490,6 +582,7 @@ function M.install(Whereabouts)
         return {
             { text = _("Show My Coordinates"), help_text = ABOUT, keep_menu_open = true, callback = function() self:syncShowCode() end },
             { text = _("Sync Coordinates"), help_text = NOW, callback = function() self:syncNow() end },
+            self:syncAllItem(),
             { text = _("Remove Coordinates"), keep_menu_open = true, callback = function(menu) self:guarded("syncLeave", menu) end },
         }
     end

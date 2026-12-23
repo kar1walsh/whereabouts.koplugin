@@ -165,6 +165,48 @@ function M.install(Whereabouts)
         if wait then UIManager:close(wait) end
     end
 
+    -- Every book here that can have a map, once: { { path, id } }, those that have one first.
+    -- KOReader's data of a book is only read. rest: called between the books.
+    function Whereabouts:scannableBooks(rest)
+        self:booksHere()
+        local _file, files = open_file()
+        local new = not_seen(files)
+        for _i, path in ipairs(new) do
+            rest()
+            local attr = lfs.attributes(path)
+            if attr then files[path] = { id_of(path), attr.size, attr.modification } end
+        end
+        if new[1] then
+            -- Opened anew: something else may have been saved in it meanwhile.
+            local file, now = open_file()
+            for _i, path in ipairs(new) do now[path] = files[path] end
+            file:saveSetting("files", now)
+            file:flush()
+        end
+        local registry, paths = require("document/documentregistry"), {}
+        for path in pairs(files) do paths[#paths + 1] = path end
+        table.sort(paths)
+        local with, without, seen = {}, {}, {}
+        for _i, scanned in ipairs({ true, false }) do
+            for _j, path in ipairs(paths) do
+                rest()
+                local id = files[path][1]
+                -- Of two copies of a book, the one with the map. One that goes by its place
+                -- on this device means nothing to another.
+                if not seen[id] and id ~= path and (scanfile.find(path) ~= nil) == scanned then
+                    local ok, provider = pcall(registry.getProvider, registry, path)
+                    if ok and provider and type(provider.getTextFromXPointers) == "function" then
+                        seen[id] = true
+                        local list = scanned and with or without
+                        list[#list + 1] = { path = path, id = id }
+                    end
+                end
+            end
+        end
+        for _i, book in ipairs(without) do with[#with + 1] = book end
+        return with
+    end
+
     -- The books My Atlas is made of.
     function Whereabouts:atlasBooks()
         local books = self:collectedBooks()
