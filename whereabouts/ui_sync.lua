@@ -287,6 +287,19 @@ function M.install(Whereabouts)
         return C.items[item]
     end
 
+    -- The book was opened. With nothing on its map, one that was in step had its scan deleted
+    -- here: this device has nothing of it any more. What is made now is new, and never takes
+    -- the place of the other devices' map without asking.
+    function Whereabouts:syncStartsEmpty()
+        if has_content(self.book) or not self:syncOn() or not self:bookId() then return end
+        local C = group()
+        self.sync_item = self.sync_item or syncbox.item(C.keys, self:bookId(), M.deps())
+        local rec = C.items[self.sync_item]
+        if not rec or rec.rev == 0 then return end
+        C.items[self.sync_item] = { rev = 0, changes = rec.changes }
+        save()
+    end
+
     -- The open book was saved with something changed.
     function Whereabouts:syncChanged()
         if self.sync_taking or not self:syncOn() then return end
