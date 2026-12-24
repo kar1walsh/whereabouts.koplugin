@@ -387,6 +387,7 @@ function Whereabouts:getBook()
             self:bookProblem(file, problem)
         else
             self.book_settings = settings
+            self:guarded("syncStartsEmpty")
         end
     else
         self.book = bookdata.new()

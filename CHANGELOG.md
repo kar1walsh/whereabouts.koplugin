@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.7.1
+
+**Coordinates**
+- Fixed: if a book's scan was deleted on one device, and something was then added to its map there before it had synced, the new map could replace the book's full map on your other devices without asking. Now you are asked which map to keep.
+
 ## 2.7.0
 
 **Coordinates**
