@@ -128,7 +128,7 @@ function Whereabouts:addToMainMenu(menu_items)
     menu_items.whereabouts = {
         text = _("Whereabouts"),
         sorting_hint = "tools",
-        -- Built when opened: Needs review is there only when it has something in it.
+        -- Built when opened: what it says depends on the book.
         sub_item_table_func = function() return self:menuItems() end,
     }
 end
@@ -140,7 +140,7 @@ function Whereabouts:menuItems()
     return {
         entry(_("Open Map"), function() self:onWhereaboutsOpen() end),
         scan("book"),
-        { text = _("More Scans"), sub_item_table = { scan("offline"), scan("chapter"), scan("offline_chapter"), self:autoScanItem() } },
+        { text = _("More Scans"), sub_item_table = { scan("chapter"), scan("offline"), self:autoScanItem() } },
         {
             text = _("Spoiler Guard"),
             help_text = _("Hides places you haven't reached yet. On for fiction and off for history, until you change it for a book."),
@@ -294,7 +294,7 @@ function Whereabouts:getPack(quiet)
             -- The first sentence, in plain words; the rest (the library's own) is in crash.log.
             text = text .. "\n\n" .. why:gsub("%s*%(.*$", "") .. " " .. _("Details are in crash.log.")
         end
-        if not quiet then self:mapMenuTap(text) end
+        if not quiet then self:mapMenuTap(text, code) end
         return nil
     end
     self.pack = P
@@ -381,12 +381,13 @@ function Whereabouts:getBook()
         local found, err = pcall(scanfile.bring, self.ui.document.file, dir)
         if not found then logger.warn("Whereabouts: the scan was not looked for elsewhere:", err) end
         file = carry_over.file(dir .. OLD_SAVED_FILE, file)
-        local D, problem, settings = bookstore.open(file)
+        local D, problem, settings, damaged = bookstore.open(file)
         self.book = D
         if problem then
             self:bookProblem(file, problem)
         else
             self.book_settings = settings
+            if damaged then self:guarded("bookRestored", file, damaged) end
             self:guarded("syncStartsEmpty")
         end
     else
@@ -405,6 +406,16 @@ function Whereabouts:bookProblem(file, problem)
     local text = _("This book's saved places can't be read. They're left as they are, and new changes won't be saved.")
     if copy then text = text .. "\n\n" .. T(_("A copy is kept in %1"), copy) end
     UIManager:nextTick(function() info(text) end)
+end
+
+-- The saved file was damaged, and the book goes on from KOReader's backup of it.
+function Whereabouts:bookRestored(file, copy)
+    logger.warn("Whereabouts: damaged:", file, "copy:", copy)
+    bookstore.restore(file, self.book_settings)
+    self:syncStartsOver()
+    UIManager:nextTick(function()
+        info(_("This book's saved places were damaged. Whereabouts went back to the last good copy, so your latest changes may be missing."))
+    end)
 end
 
 -- Book-data edits that mark it for saving.
@@ -1134,7 +1145,8 @@ function Whereabouts:lookupSelection(selection)
         if likely and r.id == likely.id then table.insert(list, 1, table.remove(list, i)) break end
     end
     self:showPickList(cleaned, list, function(place)
-        self:guarded("placeChosen", D, place, cleaned, norm, pos, from[place], pos_known)
+        -- Not D: another device's map may have come in meanwhile.
+        self:guarded("placeChosen", self:getBook(), place, cleaned, norm, pos, from[place], pos_known)
     end, { text = _("Search…"), callback = function()
         self:searchPlace(T(_("Where is “%1”?"), cleaned), "lookupSearched",
             { text = cleaned, norm = norm, pos = pos, pos_known = pos_known })
@@ -1259,6 +1271,7 @@ require("whereabouts/ui_settings").install(Whereabouts)
 require("whereabouts/ui_map").install(Whereabouts)
 require("whereabouts/ui_ai").install(Whereabouts)
 require("whereabouts/ui_offline").install(Whereabouts)
+require("whereabouts/ui_setup").install(Whereabouts)
 require("whereabouts/ui_progress").install(Whereabouts)
 require("whereabouts/ui_scans").install(Whereabouts)
 require("whereabouts/ui_bookmap").install(Whereabouts)
