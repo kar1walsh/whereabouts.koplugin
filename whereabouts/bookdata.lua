@@ -224,18 +224,6 @@ function bookdata.resolved(D, norm)
     return D.edits.resolved[norm]
 end
 
--- Distinct norms of the mentions of `key`, in first-mention order.
-function bookdata.norms_of(D, key)
-    local seen, out = {}, {}
-    for _, m in ipairs(D.mentions) do
-        if m.key == key and m.norm and not seen[m.norm] then
-            seen[m.norm] = true
-            out[#out + 1] = m.norm
-        end
-    end
-    return out
-end
-
 -- A position for a fictional place at anchor (a row): a little further east for
 -- each one already there, so their pins do not cover each other.
 local FICTIONAL_STEP = 0.03 -- degrees of longitude
@@ -324,30 +312,6 @@ function bookdata.repoint(D, old_key, new_key, norms)
     end
     if old_key ~= new_key then prune(D, { [old_key] = true }) end
     return #moved
-end
-
--- Delete a place and its mentions; its names stay removed in this book.
-function bookdata.remove_place(D, key)
-    local norms = bookdata.norms_of(D, key)
-    local keep = {}
-    for _, m in ipairs(D.mentions) do
-        if m.key ~= key then keep[#keep + 1] = m end
-    end
-    D.mentions = keep
-    for _, n in ipairs(norms) do
-        D.edits.removed[n] = true
-        D.edits.resolved[n] = nil
-        D.edits.chosen[n] = nil
-        D.auto_resolved[n] = nil
-    end
-    for n, k in pairs(D.auto_resolved) do
-        if k == key then D.auto_resolved[n] = nil end
-    end
-    for n, k in pairs(D.edits.resolved) do
-        if k == key then D.edits.resolved[n], D.edits.chosen[n] = nil, nil end
-    end
-    D.places[key] = nil
-    return norms
 end
 
 -- Takes out the mentions of norm that drop(m) picks. Returns them.
@@ -473,29 +437,6 @@ function bookdata.remove_name(D, norm)
     take_unresolved(D, norm)
     settle_name(D, norm, keys)
     prune(D, keys)
-end
-
--- Drops only what one group of Needs review ("guesses", "unresolved" or
--- "lookups") holds for a name, leaving Gemini's confirmed results for it.
-function bookdata.dismiss(D, norm, group)
-    if group == "unresolved" then
-        take_unresolved(D, norm)
-        return
-    end
-    local layer = group == "guesses" and "offline" or "reader"
-    local _, keys = take_mentions(D, norm, function(m) return m.norm == norm and bookdata.layer(m) == layer end)
-    local map = group == "guesses" and D.auto_resolved or D.edits.resolved
-    if map[norm] then keys[map[norm]] = true end
-    map[norm] = nil
-    prune(D, keys)
-end
-
--- True when Gemini confirmed this name somewhere in the book.
-function bookdata.ai_has(D, norm)
-    for _, m in ipairs(D.mentions) do
-        if same_name(m.norm, norm) and bookdata.layer(m) == "ai" then return true end
-    end
-    return false
 end
 
 -- True when a layer's results ("offline" or "ai") were made for another

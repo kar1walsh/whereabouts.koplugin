@@ -13,6 +13,8 @@ local N_ = _.ngettext
 
 local bookdata = require("whereabouts/bookdata")
 local matcher = require("whereabouts/matcher")
+local matter = require("whereabouts/matter")
+local sentence = require("whereabouts/sentence")
 local symbols = require("whereabouts/symbols")
 local viewmodel = require("whereabouts/viewmodel")
 
@@ -167,6 +169,18 @@ return {
 
         -- What the card says: the name, where it is, a line when that is only
         -- approximate, a quote, and how often and where first it is mentioned.
+        -- The whole sentence of the book that the quote of details (see viewmodel) is from.
+        -- The quote itself when the book has it no longer, or the sentence goes on past the
+        -- page with the spoiler guard on.
+        function Whereabouts:wholeSentence(details, at)
+            if not details.quote or not details.quote_off then return details.quote end
+            local ok, found = pcall(function()
+                local limit = at.guard and at.pos and at.pos.ch == details.quote_ch and at.pos.off or nil
+                return sentence.around(self:chapters():chapter_text(details.quote_ch), details.quote, details.quote_off, nil, limit)
+            end)
+            return ok and found or details.quote
+        end
+
         function Whereabouts:placeCardText(pin)
             local place = pin.place
             local where, note = self:whereText(pin)
@@ -175,9 +189,11 @@ return {
             local at = view.at or self:at(view.pos)
             local details = viewmodel.details(place.key, viewmodel.visible(self:getBook(), at), at)
             local count = pin.count or 0
-            return join("\n\n", top, details.quote and "“" .. details.quote .. "”",
+            local number = details.ch and matter.chapter_number(self:chapters():title(details.ch))
+            local chapter = number and T(_("Chapter %1"), number) or details.ch and self:chapterName(details.ch)
+            return join("\n\n", top, details.quote and "“" .. self:wholeSentence(details, at) .. "”",
                 join(" · ", count > 0 and T(N_("Mentioned once", "Mentioned %1 times", count), count),
-                    details.ch and T(_("First in %1"), self:chapterName(details.ch))))
+                    chapter and T(_("First in %1"), chapter)))
         end
 
         function Whereabouts:showPlaceCard(pin)

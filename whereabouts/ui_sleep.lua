@@ -10,8 +10,8 @@
 -- Screensaver:setup. When the setting is on and a book is open, it hands
 -- KOReader a picture as if it were the book's cover; KOReader then shows it with
 -- its own turning, refreshing and unlocking. On a poweroff or reboot screen, for
--- a book excluded from sleep screens, or if anything fails, KOReader's own sleep
--- screen is left as it is.
+-- a book excluded from sleep screens (by itself, or as finished or on hold), or if
+-- anything fails, KOReader's own sleep screen is left as it is.
 local DataStorage = require("datastorage")
 local Device = require("device")
 local LuaSettings = require("luasettings")
@@ -42,6 +42,17 @@ end
 -- The settings, when no book is open.
 function M.saved()
     return LuaSettings:open(DataStorage:getSettingsDir() .. "/whereabouts.lua")
+end
+
+-- Whether the reader keeps this book off the sleep screen, as KOReader does with covers.
+-- about: KOReader's settings of the book, or nil.
+function M.left_out(about)
+    if not about then return false end
+    if about:isTrue("exclude_screensaver") then return true end
+    local summary = about:readSetting("summary")
+    local status = type(summary) == "table" and summary.status
+    return status == "complete" and G_reader_settings:isTrue("screensaver_exclude_finished_books")
+        or status == "abandoned" and G_reader_settings:isTrue("screensaver_exclude_on_hold_books") or false
 end
 
 -- On a Kindle with ads KOReader leaves the sleep screen to Amazon, and never asks
@@ -115,23 +126,34 @@ function M.install(Whereabouts)
             self.settings:saveSetting(name, value)
             self.settings:flush()
         end
+        -- What is only about My Atlas is there while it is the sleep screen, so the open page
+        -- is made anew. menu: KOReader's.
+        local function anew(menu)
+            if menu and menu.item_table then menu.item_table = self:sleepMenu() end
+        end
         local function map(id, text)
             return {
                 text = text,
                 radio = true,
                 enabled_func = function() return self:sleepScreenOn() end,
                 checked_func = function() return self:sleepMap() == id end,
-                callback = function() set("sleep_map", id) end,
+                callback = function(menu)
+                    set("sleep_map", id)
+                    anew(menu)
+                end,
             }
         end
         local atlas = map("atlas", _("Show My Atlas"))
         atlas.separator = true
-        return {
+        local items = {
             {
                 text = _("Use the Map as Sleep Screen"),
                 help_text = _("When the device sleeps, show a map, with the cover, the chapter, a line from the book and how far you are. It never shows anything past your page, whatever Spoiler Guard says. A book with no places gets a plain map."),
                 checked_func = function() return self:sleepScreenOn() end,
-                callback = function() set("sleep_screen", not self:sleepScreenOn()) end,
+                callback = function(menu)
+                    set("sleep_screen", not self:sleepScreenOn())
+                    anew(menu)
+                end,
                 separator = true,
             },
             map("book", _("Show the Book's Map")),
@@ -143,23 +165,25 @@ function M.install(Whereabouts)
                 checked_func = function() return self:sleepCloseUp() end,
                 callback = function() set("sleep_close_up", not self:sleepCloseUp()) end,
             },
-            {
+        }
+        if self:sleepScreenOn() and self:sleepMap() == "atlas" then
+            items[#items + 1] = {
                 text = _("Rotate Places in My Atlas"),
                 help_text = _("Each time the device sleeps, My Atlas goes to another of its places, close up, and says which of your books it is in. Off: the whole world with all of them."),
-                enabled_func = function() return self:sleepScreenOn() and self:sleepMap() == "atlas" end,
                 checked_func = function() return self:sleepRotate() end,
                 callback = function() set("sleep_rotate", not self:sleepRotate()) end,
-            },
-            {
+            }
+            items[#items + 1] = {
                 text = _("Show Quotes in My Atlas"),
                 help_text = _("The place on the map comes with a quote from the book it is in. Off: only its name and the book. The quote from the book you are reading, at the bottom, always stays."),
-                enabled_func = function() return self:sleepScreenOn() and self:sleepMap() == "atlas" and self:sleepRotate() end,
+                enabled_func = function() return self:sleepRotate() end,
                 checked_func = function() return self:sleepQuotes() end,
                 callback = function() set("sleep_quotes", not self:sleepQuotes()) end,
-                separator = true,
-            },
-            self:endMapItem(),
-        }
+            }
+        end
+        items[#items].separator = true
+        items[#items + 1] = self:endMapItem()
+        return items
     end
 
     -- Draws opts (see MapWidget) as a picture of its own, w by h. Also returns its zoom.
@@ -415,7 +439,7 @@ function M.install(Whereabouts)
             },
             at = function() return { pos = last.pos, guard = true, chapters = last.chapters, offline = true } end,
             chapterNumber = function() return last.number, last.numbers end,
-            bookProblem = function() end, -- it is told when the book is opened
+            bookProblem = function() end, bookRestored = function() end, -- it is told, and put right, when the book is opened
             bookFileContent = function(_self, path)
                 local ok, data = pcall(function()
                     local book = require("document/documentregistry"):openDocument(file)
@@ -434,7 +458,7 @@ function M.install(Whereabouts)
             local w, h = Device.screen:getWidth(), Device.screen:getHeight()
             if w > h then w, h = h, w end
             local map, _latest, caption = wb:stillMap(w, h)
-            if map and caption then paint_caption(map, caption, w, h, Device.screen:scaleBySize(12)) end
+            if map and caption then require("whereabouts/mapcard").paint(map, caption, w, h, Device.screen:scaleBySize(12)) end
             return map
         end)
         pcall(wb.dropPicture, wb)
@@ -456,12 +480,15 @@ function M.install(Whereabouts)
             local ok, bb
             if ui and ui.document then
                 if not (wb and wb.sleepScreenOn and wb:sleepScreenOn()) then return end
-                if ui.doc_settings and ui.doc_settings:isTrue("exclude_screensaver") then return end
+                if M.left_out(ui.doc_settings) then return end
                 ok, bb = pcall(wb.sleepPicture, wb)
             else
                 if G_reader_settings:isTrue("screensaver_hide_cover_in_filemanager") then return end
                 ok, bb = pcall(function()
                     local settings = M.saved()
+                    local last = settings:readSetting("sleep_last")
+                    if type(last) == "table" and type(last.file) == "string"
+                        and M.left_out(require("docsettings"):open(last.file)) then return nil end
                     return settings:isTrue("sleep_screen") and M.resting(settings, ss.ui and ss.ui.bookinfo) or nil
                 end)
             end

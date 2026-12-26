@@ -1,5 +1,5 @@
 -- The offer to scan on a book's first map, what a finished scan asks, and Scan
--- Book Offline (a mixin on Whereabouts). Device-only (KOReader UI modules).
+-- Offline (a mixin on Whereabouts). Device-only (KOReader UI modules).
 --
 -- The offline scan finds the names of the map pack's place list in the book:
 -- no internet, no key, nothing sent. It runs as a scan of ui_ai.lua does
@@ -20,6 +20,7 @@ local scan = require("whereabouts/scan")
 local viewmodel = require("whereabouts/viewmodel")
 
 local PAUSE = 0.02
+local AUTO_TRIES = 3
 local SAVE_EVERY = 5 -- chapters: what a sudden end of KOReader can cost
 
 local function info(text)
@@ -55,11 +56,12 @@ function M.install(Whereabouts)
     -- The first map of a book that has no scan: asks once whether to scan it.
     -- Nothing is read or sent here. True when it asked.
     function Whereabouts:offerScan(D)
-        if D.scan_offered or self.ai or not self.book_settings or not self:chapters():supported()
-            or bookdata.ai_any(D) or next(D.scan.done) then return false end
-        D.scan_offered = true
-        self.book_dirty = true
-        self:saveBook()
+        if not self:scanToOffer(D) then return false end
+        if self:inSetup() then
+            self:setupKey()
+            return true
+        end
+        self:noteScanOffered(D)
         self:chooseNext(_("Scan this book for places?\n\nIt runs in the background while you read. You can also start it later from the Whereabouts menu."), {
             { { _("Scan Now"), function() self:guarded("aiScan", "book") end } },
             { { _("Open Map") }, { _("Keep Reading"), function() self:keepReading() end } },
@@ -84,10 +86,13 @@ function M.install(Whereabouts)
 
     -- Notes that the open book is still to be scanned by itself, or no longer is. Not a
     -- part of its map, so other devices never see it.
-    function Whereabouts:setScanDue(due)
+    -- tried: how many times it was begun and did not end.
+    function Whereabouts:setScanDue(due, tried)
         self:getBook()
-        if not self.book_settings then return end
-        self.book_settings:saveSetting("scan_due", due or nil)
+        local settings = self.book_settings
+        if not settings or not due and not settings:isTrue("scan_due") then return end
+        settings:saveSetting("scan_due", due or nil)
+        settings:saveSetting("scan_tried", due and tried or nil)
         self.book_dirty = true
         self:saveBook()
     end
@@ -121,7 +126,9 @@ function M.install(Whereabouts)
         local todo, again = self:aiTodo(D, "book", n)
         local done = again or not todo[1] and not self:aiUnchecked(D) or bookdata.list_changed(D, "ai", n)
         D.scan_offered = true
-        self:setScanDue(false) -- a scan that fails is not tried at every opening
+        -- Due until it ends, but one that keeps failing is not tried at every opening.
+        local tried = (self.book_settings:readSetting("scan_tried") or 0) + 1
+        self:setScanDue(not done and tried < AUTO_TRIES, tried)
         if done then return end
         self:aiStart("book", todo, false, math.max(1, self:aiEstimate(D, todo).high), true)
     end
@@ -136,7 +143,7 @@ function M.install(Whereabouts)
         self:chooseNext(text, rows)
     end
 
-    -- Scan Book Offline ---------------------------------------------------------
+    -- Scan Offline ---------------------------------------------------------
 
     -- chapter: only the current one.
     function Whereabouts:offlineScan(chapter)

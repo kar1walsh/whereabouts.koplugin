@@ -614,6 +614,7 @@ return {
         -- One request per map, one after another.
         function Whereabouts:aiMapLabels(run)
             run.again = function() self:aiMapLabels(run) end
+            if self:aiHeld(run) then return end
             self:scanPhase(run, "pinning")
             -- A map removed meanwhile is simply left out, and so is a damaged one:
             -- trying it again would not help.

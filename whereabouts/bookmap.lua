@@ -167,15 +167,4 @@ function bookmap.choose(D, pins, current, kind)
     return bookmap.WORLD
 end
 
--- On map_id, the book's places that are not on it, by name.
-function bookmap.not_on_map_pins(D, map_id)
-    local out = {}
-    if is_world(map_id) then return out end
-    for _, p in pairs(D.places) do
-        if not bookmap.position(D, p, map_id) then out[#out + 1] = { place = p, count = 0, label = p.name } end
-    end
-    table.sort(out, function(a, b) return (a.place.name or "") < (b.place.name or "") end)
-    return out
-end
-
 return bookmap

@@ -117,7 +117,7 @@ end
 -- The mentions the reader may see on the map, in text order: what Gemini
 -- confirmed and the names the reader chose. which = "offline": everything but
 -- Gemini's results instead (what an offline scan counts). With at.offline also the
--- matches of Scan Book Offline, where Gemini has not scanned the chapter and the
+-- matches of Scan Offline, where Gemini has not scanned the chapter and the
 -- reader has not decided about the name: for showing, never as evidence.
 -- With at.on_map not the places the reader hid from the map.
 function viewmodel.visible(D, at, which)
@@ -285,14 +285,16 @@ function viewmodel.latest(D, at, pins, page)
 end
 
 -- For the place card: the chapter the place first comes up in, and a quote the
--- reader has come to.
+-- reader has come to, with where in the book it ends.
 function viewmodel.details(key, mentions, at)
     local out = {}
     for _, m in ipairs(mentions) do
         if m.key == key then
             out.ch = out.ch or m.ch
             local ahead = at and at.guard and m.quote_off and bookdata.before(at.pos, { ch = m.ch, off = m.quote_off })
-            out.quote = out.quote or not ahead and m.quote or nil
+            if m.quote and not out.quote and not ahead then
+                out.quote, out.quote_ch, out.quote_off = m.quote, m.ch, m.quote_off or m.off
+            end
         end
     end
     return out
@@ -308,88 +310,6 @@ function viewmodel.ai_place(D, norm, at)
         end
     end
     return key and D.places[key] and key or nil
-end
-
--- Needs review: { guesses, unresolved, lookups, count }. Each entry: { group,
--- norm, text, key (its saved place, if any), ch, count, quote }.
-function viewmodel.review(D, at)
-    local out = { guesses = {}, unresolved = {}, lookups = {} }
-    local function settled(norm)
-        return bookdata.is_removed(D, norm) or bookdata.choice(D, norm) ~= nil
-    end
-    local function add(index, entry)
-        local e = index[entry.norm]
-        if e then
-            e.count = e.count + 1
-        else
-            entry.count = 1
-            index[entry.norm] = entry
-            table.insert(out[entry.group], entry)
-        end
-    end
-
-    local done = not bookdata.list_changed(D, "ai", at.chapters) and D.ai and D.ai.done or {}
-    local visible, guesses = bookdata.visible(D, at.pos, at.guard), {}
-    for _, m in ipairs(visible) do
-        if m.norm and bookdata.layer(m) == "offline" and not done[m.ch] and not settled(m.norm)
-            and trusted(D, m, at) then
-            add(guesses, { group = "guesses", norm = m.norm, text = m.text, key = m.key, ch = m.ch })
-        end
-    end
-
-    -- Gemini's one place for each name (false: several), found in one pass.
-    local ai_key
-    local function confirmed_at(norm)
-        if not ai_key then
-            ai_key = {}
-            for _, m in ipairs(viewmodel.visible(D, at)) do
-                if m.norm and bookdata.layer(m) == "ai" then
-                    local n = m.norm:gsub("^the (.)", "%1")
-                    if ai_key[n] == nil then ai_key[n] = m.key elseif ai_key[n] ~= m.key then ai_key[n] = false end
-                end
-            end
-        end
-        return ai_key[(norm:gsub("^the (.)", "%1"))]
-    end
-
-    if not (at.guard and bookdata.list_changed(D, "ai", at.chapters)) then
-        local names, chs = {}, {}
-        for ch in pairs(D.ai and D.ai.unresolved or {}) do chs[#chs + 1] = ch end
-        table.sort(chs)
-        for _, ch in ipairs(chs) do
-            for _, u in ipairs(D.ai.unresolved[ch]) do
-                -- A name Gemini passed over here but placed elsewhere is on the map already.
-                local placed = (u.why == "skipped" or u.why == "rejected" or u.why == "alone") and confirmed_at(u.norm) ~= nil
-                -- Characters are not worth asking about.
-                local character = u.why == "person" or u.why == "vessel" or (D.ai.characters and D.ai.characters[u.norm] or 0) >= bookdata.MIN_SIGNS
-                if not placed and not character and not settled(u.norm) and not (at.guard and bookdata.before(at.pos, { ch = ch, off = u.off })) then
-                    local ahead = at.guard and u.quote_off and bookdata.before(at.pos, { ch = ch, off = u.quote_off })
-                    add(names, { group = "unresolved", norm = u.norm, text = u.name, ch = ch, quote = not ahead and u.quote or nil,
-                        why = u.why })
-                end
-            end
-        end
-    end
-
-    -- A lookup with no position was made in a book without chapters.
-    local first, hidden = {}, {}
-    for _, m in ipairs(visible) do
-        if m.norm and bookdata.layer(m) ~= "ai" then first[m.norm] = first[m.norm] or m end
-    end
-    for _, m in ipairs(D.mentions) do
-        if m.norm and bookdata.layer(m) ~= "ai" and not first[m.norm] then hidden[m.norm] = true end
-    end
-    for norm, key in pairs(D.edits.resolved) do
-        if D.places[key] and not settled(norm) and (first[norm] or not hidden[norm])
-            and confirmed_at(norm) ~= key then
-            local m = first[norm]
-            out.lookups[#out.lookups + 1] = { group = "lookups", norm = norm, key = key, count = 1,
-                text = m and m.text or norm, ch = m and m.ch }
-        end
-    end
-    table.sort(out.lookups, function(a, b) return a.norm < b.norm end)
-    out.count = #out.guesses + #out.unresolved + #out.lookups
-    return out
 end
 
 return viewmodel

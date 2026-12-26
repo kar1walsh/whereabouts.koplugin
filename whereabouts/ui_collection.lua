@@ -140,9 +140,9 @@ function M.install(Whereabouts)
             or (about:readSetting("percent_finished") or 0) >= FINISHED
         -- One in the atlas already may have come without its quotes.
         if not finished and (not old or has_quotes(old)) then return end
-        local D, problem = bookstore.open(item.scan)
+        local D, problem, _settings, damaged = bookstore.open(item.scan)
         local n = type(D.ai) == "table" and D.ai.chapters
-        if problem or not n or not D.mentions[1] then return end
+        if problem or damaged or not n or not D.mentions[1] then return end
         if not finished and old.chapters ~= n or not self:getPack(true) then return end
         self:repairBook(D) -- not saved: that is done when the book is opened
         local props = about:readSetting("doc_props") or {}

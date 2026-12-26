@@ -46,12 +46,13 @@ end
 local function open_book(path)
     local dir = DocSettings:getSidecarDir(path)
     pcall(scanfile.bring, path, dir)
-    local D, problem, settings = bookstore.open(carry_over.file(dir .. OLD_SAVED_FILE, dir .. SAVED_FILE))
-    return D, problem, settings, dir
+    local D, problem, settings, damaged = bookstore.open(carry_over.file(dir .. OLD_SAVED_FILE, dir .. SAVED_FILE))
+    -- A damaged file is put right when the reader opens the book, who is told so.
+    return D, problem or damaged and "unreadable" or nil, settings, dir
 end
 
 -- One closed book, from inside the job. Returns "came", "sent", "same", "none", "choose",
--- "newer", "bad" (its file here can't be used), "opened" (meanwhile: nothing was changed) or
+-- "newer", "large", "bad" (its file here can't be used), "opened" (meanwhile: nothing was changed) or
 -- nil when there was no answer.
 local function sync_book(C, book, run, deps)
     local item = syncbox.item(C.keys, book.id, deps)
@@ -171,11 +172,12 @@ local function report(run)
     local sent = n.sent and T(N_("1 map was sent.", "%1 maps were sent.", n.sent), n.sent)
     local out = {}
     if run.lost then out[1] = inner.NO_ANSWER
-    elseif not (came or sent or n.choose or n.newer or n.bad) then return say(_("All your books are up to date."))
+    elseif not (came or sent or n.choose or n.newer or n.large or n.bad) then return say(_("All your books are up to date."))
     else out[1] = _("Your books are synced.") end
     out[#out + 1] = came
     out[#out + 1] = sent
     if n.bad then out[#out + 1] = T(N_("1 book couldn't be synced.", "%1 books couldn't be synced.", n.bad), n.bad) end
+    if n.large then out[#out + 1] = T(N_("1 map is too large to sync.", "%1 maps are too large to sync.", n.large), n.large) end
     if n.newer then out[#out + 1] = _("Some maps come from a newer Whereabouts. Update it on this device to get them.") end
     if n.choose then
         local names, books = {}, worker:collectedBooks()
@@ -188,7 +190,7 @@ local function report(run)
         out[#out + 1] = N_("This map was changed on two devices. Open the book to choose which one to keep:",
             "These maps were changed on two devices. Open each book to choose which one to keep:", n.choose) .. "\n" .. table.concat(names, "\n")
     end
-    local plain = not (run.lost or n.bad or n.newer or n.choose)
+    local plain = not (run.lost or n.bad or n.large or n.newer or n.choose)
     say(plain and T(_("Books synced. %1"), table.concat({ came or sent, came and sent }, " ")), table.concat(out, "\n\n"))
 end
 

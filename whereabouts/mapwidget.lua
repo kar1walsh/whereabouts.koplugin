@@ -162,11 +162,15 @@ function MapWidget:_layout()
     if self.still then return end
 
     local map_range = Geom:new{ x = 0, y = 0, w = self.map_w, h = self.map_h }
+    local screen_range = Geom:new{ x = 0, y = 0, w = self.screen_w, h = self.screen_h }
     self.ges_events = {
         Tap = { GestureRange:new{ ges = "tap", range = map_range } },
         TapKey = { GestureRange:new{ ges = "tap", range = Geom:new{ x = 0, y = self.map_h, w = self.map_w, h = self.key_h } } },
         Hold = { GestureRange:new{ ges = "hold", range = map_range } },
         Swipe = { GestureRange:new{ ges = "swipe", range = map_range } },
+        -- A drag that takes 0.9 seconds or longer. It may end anywhere on the screen.
+        Pan = { GestureRange:new{ ges = "pan", range = screen_range } },
+        PanRelease = { GestureRange:new{ ges = "pan_release", range = screen_range } },
         Pinch = { GestureRange:new{ ges = "pinch", range = map_range } },
         Spread = { GestureRange:new{ ges = "spread", range = map_range } },
     }
@@ -1034,16 +1038,36 @@ function MapWidget:onSetRotationMode()
 end
 MapWidget.onScreenResize = MapWidget.onSetRotationMode
 
-function MapWidget:onSwipe(_, ges)
-    -- Drag the map with the finger: the view moves against the swipe vector.
+-- Drags the map with the finger: the view moves against its way from one spot to another.
+function MapWidget:_drag(from, to)
     self.moved = true
     self:_dropCard()
-    local end_pos = ges.end_pos or ges.pos
-    self.cx = self.cx - (end_pos.x - ges.pos.x)
-    self.cy = self.cy - (end_pos.y - ges.pos.y)
+    self.cx = self.cx - (to.x - from.x)
+    self.cy = self.cy - (to.y - from.y)
     self:_constrain()
     self:_refresh()
     return true
+end
+
+function MapWidget:onSwipe(_, ges)
+    self.pan_from = nil
+    return self:_drag(ges.pos, ges.end_pos or ges.pos)
+end
+
+-- While the finger moves only where it began is noted: redrawing the map all the time is
+-- too much for e-ink. A quick drag ends as a swipe, a slow one as a pan_release.
+function MapWidget:onPan(_, ges)
+    local rel = ges.relative
+    if not rel then return false end
+    local from = { x = ges.pos.x - rel.x, y = ges.pos.y - rel.y }
+    self.pan_from = from.y < self.map_h and from or nil
+    return self.pan_from ~= nil
+end
+
+function MapWidget:onPanRelease(_, ges)
+    local from = self.pan_from
+    self.pan_from = nil
+    return from ~= nil and self:_drag(from, ges.pos)
 end
 
 -- Two fingers move the world map three steps, a whole zoom: the quick way.

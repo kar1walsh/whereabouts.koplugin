@@ -15,7 +15,9 @@ end
 
 -- Returns the book data, a problem ("unreadable" or "unexpected", or nil) and
 -- the LuaSettings to save through. With an unreadable file the data is
--- KOReader's own backup (.old) when that is good, else an empty book.
+-- KOReader's own backup (.old) when that is good, else an empty book. A good backup is
+-- no problem once a copy of the damaged file is kept: then also returns that copy's
+-- path, and restore must be called before anything is saved.
 function bookstore.open(path)
     -- LuaSettings:open falls back to .old without saying so, and the next
     -- save would then lose the broken file. So the file is read here first.
@@ -38,8 +40,19 @@ function bookstore.open(path)
     local saved = settings:readSetting("data")
     local D, problem = bookdata.migrate(saved)
     if saved == nil and next(settings.data) ~= nil then problem = "unexpected" end
-    if broken then problem = "unreadable" end
+    if broken then
+        local copy = not problem and type(saved) == "table" and bookstore.keep_copy(path)
+        if copy then return D, nil, settings, copy end
+        problem = "unreadable"
+    end
     return D, problem, settings
+end
+
+-- Puts the backup's data in the place of a damaged file, of which open kept a copy. The
+-- file is removed first: KOReader would make it the new backup, in the place of the good one.
+function bookstore.restore(path, settings)
+    os.remove(path)
+    settings:flush()
 end
 
 -- Keeps a copy of the file beside it and returns the copy's path (an earlier

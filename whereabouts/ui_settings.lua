@@ -168,8 +168,8 @@ return {
             return items
         end
 
-        -- The saved key is never put in the dialog.
-        function Whereabouts:askGeminiKey(touchmenu)
+        -- The saved key is never put in the dialog. after: called when a key was saved.
+        function Whereabouts:askGeminiKey(touchmenu, after)
             local dialog
             local function save(value)
                 UIManager:close(dialog)
@@ -203,6 +203,7 @@ return {
                                 return
                             end
                             save(text)
+                            if after then after() end
                         end,
                     },
                 } },

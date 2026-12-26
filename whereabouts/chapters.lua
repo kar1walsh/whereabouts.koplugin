@@ -264,11 +264,6 @@ function C:chapter_of(xp)
     return idx
 end
 
-function C:position_of(xp)
-    local i = self:chapter_of(xp)
-    return { ch = i, off = self:offset_in(i, xp) }
-end
-
 -- Returns chapter index, page start xp, and the safe end xp of the current
 -- page (next page start, clamped to the chapter end).
 function C:page_bounds()

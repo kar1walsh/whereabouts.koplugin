@@ -132,6 +132,8 @@ local function run(fn, failed, poll)
     end
 end
 
+local MAX_BOX = 1024 * 1024 -- the most the server takes for one item (worker.js)
+
 -- One request, from inside a job. Returns the status (nil: no answer), rev and body.
 local function ask(keys, method, path, rev, body)
     local req = M.request{
@@ -152,9 +154,13 @@ local function ask(keys, method, path, rev, body)
     return r.status, tonumber((r.headers or {})["x-rev"]) or 0, r.body
 end
 
+-- What tells a box from every other: its last bytes, which are made from all of it.
+local function seal(box) return syncbox.hex(box:sub(-32)) end
+
 -- Brings one item up to date. o: id; mine() -> what to send, or nil when there is
 -- nothing; take(theirs, rev): puts in what came, returns what to send back, if
--- anything; later: the caller saves. Returns "sent", "same", "came", "none" or nil (no answer, or not understood).
+-- anything; later: the caller saves. Returns "sent", "same", "came", "none", "large" (the
+-- server takes none of that size) or nil (no answer, or not understood).
 -- o.fresh: what is there is asked for even when it is what this device had last.
 local function exchange(C, o, deps)
     local item = syncbox.item(C.keys, o.id, deps)
@@ -166,7 +172,10 @@ local function exchange(C, o, deps)
         local status, rev, box = ask(C.keys, "GET", "/v1/item/" .. item, fresh and 0 or rec.rev)
         if not status then return nil end
         local send, base = nil, rec.rev
-        if status == 200 and (fresh or rev ~= rec.rev) then
+        if status == 200 and rec.sent and type(box) == "string" and seal(box) == rec.sent then
+            -- What this device sent last: it arrived, but the answer was lost.
+            rec.rev, base, rec.sent = rev, rev, nil
+        elseif status == 200 and (fresh or rev ~= rec.rev) then
             local theirs = syncbox.open(C.keys, item, box, in_turns(deps))
             if not theirs then
                 logger.warn("Whereabouts: Coordinates: what came could not be opened")
@@ -188,12 +197,17 @@ local function exchange(C, o, deps)
         local changes = rec.changes
         rec.dirty = true -- until the server has it
         local made
-        status, made = ask(C.keys, "POST", "/v1/item/" .. item, base, syncbox.lock(C.keys, item, send, in_turns(deps)))
+        local locked = syncbox.lock(C.keys, item, send, in_turns(deps))
+        if #locked > MAX_BOX then result = "large" break end
+        rec.sent = seal(locked)
+        if group() == C then save() end -- KOReader may be closed before the answer comes
+        status, made = ask(C.keys, "POST", "/v1/item/" .. item, base, locked)
         if status == 200 then
-            rec.rev, result = made, result or "sent"
+            rec.rev, result, rec.sent = made, result or "sent", nil
             -- Changed again while it was on its way: still to be sent.
             if rec.changes == changes then rec.dirty, rec.mine = nil, nil end
             break
+        elseif status == 413 then result = "large" break
         elseif status ~= 409 then return nil end
     end
     if group() == C and not o.later then save() end
@@ -285,6 +299,16 @@ function M.install(Whereabouts)
         if not item then return nil end
         C.items[item] = C.items[item] or { rev = 0 }
         return C.items[item]
+    end
+
+    -- The open book went back to an older copy of its map: that never takes the place of
+    -- the other devices' map without asking.
+    function Whereabouts:syncStartsOver()
+        if not self:syncOn() or not self:bookId() then return end
+        local C = group()
+        local rec = record(self, C)
+        C.items[self.sync_item] = { rev = 0, dirty = true, changes = rec.changes }
+        save()
     end
 
     -- The book was opened. With nothing on its map, one that was in step had its scan deleted
@@ -454,6 +478,7 @@ function M.install(Whereabouts)
                 elseif empty and self.book then UIManager:show(require("ui/widget/notification"):new{ text = text }) end
             elseif said then
                 if result == nil then info(NO_ANSWER)
+                elseif result == "large" then info(_("This book's map is too large to sync. It stays on this device."))
                 else
                     info(result == "none" and _("Nothing to sync yet. Scan the book for places first.")
                         or result == "sent" and _("Synced. This book's map was sent.") or _("Synced. This book's map is up to date."), 3)

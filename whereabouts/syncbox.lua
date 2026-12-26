@@ -135,7 +135,8 @@ end
 function syncbox.pack_book(D, check)
     local out = copy(D)
     out.pack_version = nil
-    if type(out.ai) == "table" then out.ai.report = nil end
+    -- partial: a long chapter not finished yet, with its passages.
+    if type(out.ai) == "table" then out.ai.report, out.ai.partial = nil, nil end
     each_quote(out, function(m)
         if m.quote then m.quote_is, m.quote = { #m.quote, check(m.quote) }, nil end
     end)
@@ -159,7 +160,7 @@ function syncbox.same(a, b) return text(a) == text(b) end
 
 -- What a book says that others are told, sent or not. The passages are not in it: each
 -- device finds them, and where they end, by itself.
-local OWN = { quote = true, quote_is = true, quote_off = true, pack_version = true, report = true }
+local OWN = { quote = true, quote_is = true, quote_off = true, pack_version = true, report = true, partial = true }
 function syncbox.gist(D) return text(D, OWN) end
 
 local function evened(text) return (text:gsub("\194\160", " "):gsub("[ \t-\r]+", " ")) end

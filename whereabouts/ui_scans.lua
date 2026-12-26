@@ -35,13 +35,9 @@ function M.install(Whereabouts)
     end
 
     -- The current chapter: 0 or 100, or the share of a long one that is done.
-    function Whereabouts:chapterPercent(D, n, offline)
+    function Whereabouts:chapterPercent(D, n)
         local pos, known = self:currentPos()
         if not known then return 0 end
-        if offline then
-            if self:offlinePercent(D, n) == 0 then return 0 end
-            return D.scan.done[pos.ch] and 100 or 0
-        end
         local A = D.ai or {}
         if bookdata.list_changed(D, "ai", n) then return 0 end
         if (A.done or {})[pos.ch] and not (A.redo or {})[pos.ch] then return 100 end
@@ -51,8 +47,8 @@ function M.install(Whereabouts)
     end
 
     local NAMES = {
-        book = _("Scan Book for Places"), offline = _("Scan Book Offline"),
-        chapter = _("Scan Chapter"), offline_chapter = _("Scan Chapter Offline"),
+        book = _("Scan Book for Places"), offline = _("Scan Offline"),
+        chapter = _("Scan Chapter"),
     }
     local RUNNING = {
         book = _("Scanning Book: %1%%2"), offline = _("Scanning Offline: %1%%2"),
@@ -61,9 +57,9 @@ function M.install(Whereabouts)
 
     function Whereabouts:scanName(kind) return NAMES[kind] end
 
-    -- Which of the four entries run belongs to. Pinning is the end of a book's scan.
+    -- Which of the three entries run belongs to. Pinning is the end of a book's scan.
     function Whereabouts:scanKind(run)
-        if run.scope == "offline" then return run.only and "offline_chapter" or "offline" end
+        if run.scope == "offline" then return "offline" end
         return run.scope == "chapter" and "chapter" or "book"
     end
 
@@ -74,13 +70,13 @@ function M.install(Whereabouts)
             local C = self:chapters()
             if not C:supported() then return 0 end
             local D, n = mine and run.D or self:getBook(), C:count()
-            if kind == "book" then return self:scanPercent(D, n) end
+            if kind == "book" then return mine and run.rescan and run.fresh and 0 or self:scanPercent(D, n) end
             if kind == "offline" then return self:offlinePercent(D, n) end
-            return self:chapterPercent(D, n, kind == "offline_chapter")
+            return self:chapterPercent(D, n)
         end)
         if not ok then percent = 0 end
         if mine then
-            return T(RUNNING[kind], percent, run.busy and T(_(", Retry %1 of 3"), run.busy) or "")
+            return T(RUNNING[run.scope == "offline" and run.only and "offline_chapter" or kind], percent, run.busy and T(_(", Retry %1 of 3"), run.busy) or "")
         end
         if percent == 0 then return NAMES[kind] end
         if percent >= 100 then return T(_("%1 (100%)"), NAMES[kind]) end
@@ -90,8 +86,13 @@ function M.install(Whereabouts)
     function Whereabouts:scanMenuTap(kind)
         local run = self.ai
         if run and self:scanKind(run) == kind then return self:guarded("showProgress") end
-        if kind == "offline" then return self:guarded("offlineScan") end
-        if kind == "offline_chapter" then return self:guarded("offlineScan", true) end
+        if kind == "offline" then
+            if run or not self:chapters():supported() then return self:guarded("offlineScan") end
+            return self:chooseNext(_("What do you want to scan offline?"), {
+                { { _("Whole Book"), function() self:guarded("offlineScan") end } },
+                { { _("This Chapter"), function() self:guarded("offlineScan", true) end } },
+            })
+        end
         self:guarded("aiScan", kind)
     end
 end

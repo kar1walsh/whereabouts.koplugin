@@ -22,12 +22,6 @@ function picgeo.to_lonlat(u, v, w, h)
     return geo.unproject(x0 + u * pw, y0 + v * ph, 0)
 end
 
-function picgeo.to_uv(lon, lat, w, h)
-    local x0, y0, pw, ph = frame(w, h)
-    local x, y = geo.project(lon, lat, 0)
-    return (x - x0) / pw, (y - y0) / ph
-end
-
 -- Zoom levels for a w x h picture: up to its own size (capped), plus one of overzoom.
 function picgeo.zooms(w, h)
     local side = math.min(math.max(w, h), picgeo.MAX_SIDE)

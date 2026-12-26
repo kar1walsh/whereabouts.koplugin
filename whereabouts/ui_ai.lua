@@ -41,6 +41,9 @@ local GRACE = 60
 -- Only when Google says that it is busy (HTTP 503): how often the same request is
 -- sent again, and the seconds before each time.
 local BUSY_TRIES, BUSY_WAIT = 3, { 15, 30, 60 }
+-- After a sleep: how often it looks for Wi-Fi, 3 seconds apart, and how many sleeps in a
+-- row may cost a request.
+local WAKE_TRIES, MAX_SLEPT = 20, 3
 -- Pages that show how much text a page of this book holds.
 local ENOUGH_PAGES = 8
 
@@ -71,16 +74,6 @@ end
 return {
     install = function(Whereabouts)
         -- Starting ------------------------------------------------------------
-
-        function Whereabouts:onAiScanBook()
-            self:guarded("aiScan", "book")
-            return true
-        end
-
-        function Whereabouts:onAiScanChapter()
-            self:guarded("aiScan", "chapter")
-            return true
-        end
 
         -- The chapters a scan of this scope would send, and whether they are
         -- being scanned again. None: only the final check or the maps are left to do.
@@ -182,7 +175,17 @@ return {
                 return
             end
             if self:geminiKey() == "" then
-                info(_("Scanning needs your own Gemini API key. Add it in Whereabouts → Settings. Show on Map works without one."))
+                -- Without a map either, the setup begins with that.
+                if self:inSetup() and not self:getPack(true) then return self:getPack() end
+                UIManager:show(ConfirmBox:new{
+                    text = _("Scanning needs your own Gemini API key, from Google AI Studio. Show on Map works without one."),
+                    ok_text = _("Enter Key"),
+                    ok_callback = function()
+                        UIManager:nextTick(function()
+                            self:askGeminiKey(nil, function() self:guarded("aiScan", scope, wanted) end)
+                        end)
+                    end,
+                })
                 return
             end
             if not self:getPack() then return end
@@ -289,13 +292,10 @@ return {
             local D = self:getBook()
             local A = ai_apply.layer(D)
             A.chapters = self:chapters():count()
-            if scope == "book" then A.checked = nil end
-            if again then
-                for _i, ch in ipairs(todo) do A.redo[ch] = true end
-                for _i, m in ipairs(bookdata.maps(D)) do m.read = false end
-            end
             self.book_dirty = true
-            local run = { D = D, scope = scope, todo = todo, next = 1, max = max, sent = 0,
+            -- fresh: no answer has come yet, so what an earlier scan found still stands.
+            local run = { D = D, scope = scope, todo = todo, next = 1, max = max, sent = 0, fresh = true,
+                rescan = again, saved = {},
                 parts = {}, size = 0, queue = {}, client = self:geminiClient(), had = {} }
             for _k, p in pairs(D.places) do run.had[p] = true end
             self.ai = run
@@ -353,10 +353,26 @@ return {
 
         function Whereabouts:aiCheckKey(run)
             run.again = function() self:aiCheckKey(run) end
+            if self:aiHeld(run) then return end
             self:scanPhase(run, "key")
             local job, err = run.client:check(self:geminiKey(), self:geminiModel())
             if not job then return self:aiStop(run, err, true) end
             self:aiAwait(run, job, "aiFill")
+        end
+
+        -- The first answer of a scan: only from here on is an earlier scan of these chapters
+        -- out of date. Before it, a scan that fails leaves the book as complete as it was.
+        function Whereabouts:aiAnswered(run)
+            if not run.fresh then return end
+            run.fresh = nil
+            local A = ai_apply.layer(run.D)
+            if run.scope == "book" then A.checked = nil end
+            if run.rescan then
+                for _i, ch in ipairs(run.todo) do
+                    if not run.saved[ch] then A.redo[ch] = true end
+                end
+                for _i, m in ipairs(bookdata.maps(run.D)) do m.read = false end
+            end
         end
 
         -- Waits for a request, keeping the device awake; then calls method with its result.
@@ -364,7 +380,70 @@ return {
             run.job, run.deadline = job, os.time() + (job.seconds or 180) + GRACE
             UIManager:preventStandby()
             run.awake = true
-            self:aiLater(run, job.poll_seconds or POLL, "aiPoll", method, ...)
+            -- KOReader's Auto Suspend asks this, not the above.
+            local ok, share = pcall(require, "pluginshare")
+            if ok and type(share) == "table" and not share.pause_auto_suspend then
+                share.pause_auto_suspend, run.share = true, share
+            end
+            self:aiLater(run, job.poll_seconds or POLL, "aiPoll", job, method, ...)
+        end
+
+        -- Lets the device sleep again.
+        local function rest(run)
+            if run.awake then
+                run.awake = nil
+                UIManager:allowStandby()
+            end
+            if run.share then run.share.pause_auto_suspend, run.share = nil, nil end
+        end
+
+        -- Sleep ---------------------------------------------------------------
+
+        -- The connection does not live through a sleep: the request is given up, and sent
+        -- again (run.again) when the device is awake and has Wi-Fi.
+        function Whereabouts:onSuspend()
+            local run = self.ai
+            if not run or run.scope == "offline" then return end
+            run.asleep = true
+            if run.job then
+                pcall(run.client.cancel, run.client, run.job)
+                run.job, run.waiting = nil, true
+                run.slept = (run.slept or 0) + 1
+            end
+            rest(run)
+        end
+
+        function Whereabouts:onResume()
+            local run = self.ai
+            if run and run.asleep and not run.waking then
+                run.waking = true
+                self:aiLater(run, 3, "aiWake", WAKE_TRIES)
+            end
+        end
+
+        -- Whether nothing may be sent now; run.again is then called after the sleep.
+        function Whereabouts:aiHeld(run)
+            if run.asleep then run.waiting = true end
+            return run.asleep
+        end
+
+        function Whereabouts:aiWake(run, tries)
+            local ok, online = pcall(function()
+                local manager = require("ui/network/manager")
+                return manager:isConnected() and manager:isOnline()
+            end)
+            if ok and not online then
+                if tries > 1 then return self:aiLater(run, 3, "aiWake", tries - 1) end
+                return self:aiStop(run, _("The device went to sleep, and Wi-Fi did not come back."), true)
+            end
+            run.asleep, run.waking = nil, nil
+            if (run.slept or 0) > MAX_SLEPT then
+                return self:aiStop(run, _("The device kept going to sleep before Gemini could answer."), true)
+            end
+            if run.waiting then
+                run.waiting = nil
+                run.again()
+            end
         end
 
         -- Extracting text clears a selection, so a scan waits for it to end.
@@ -516,6 +595,7 @@ return {
 
         function Whereabouts:aiSend(run, parts, ready)
             run.again = function() self:aiSend(run, parts, ready) end
+            if self:aiHeld(run) then return end
             self:scanPhase(run, "asking")
             local job, err = run.client:start(self:geminiKey(), self:geminiModel(), ready.prompt)
             if not job then return self:aiStop(run, err, true) end
@@ -523,23 +603,17 @@ return {
             self:aiAwait(run, job, "aiReply", parts, ready)
         end
 
-        -- Lets the device sleep again.
-        local function rest(run)
-            if run.awake then
-                run.awake = nil
-                UIManager:allowStandby()
-            end
-        end
-
-        function Whereabouts:aiPoll(run, method, ...)
+        -- job: when it is no longer the one waited for, it was given up (onSuspend).
+        function Whereabouts:aiPoll(run, job, method, ...)
+            if run.job ~= job then return end
             local result = run.client:poll(run.job)
             if not result then
                 if os.time() > run.deadline then
                     return self:aiStop(run, _("Gemini did not answer in time."), true)
                 end
-                return self:aiLater(run, run.job.poll_seconds or POLL, "aiPoll", method, ...)
+                return self:aiLater(run, run.job.poll_seconds or POLL, "aiPoll", job, method, ...)
             end
-            run.job = nil
+            run.job, run.slept = nil, nil
             if not result.ok then
                 logger.warn("Whereabouts: request failed:", (self:withoutKey(result.detail or result.error):gsub("[%z\1-\31\127-\255]", " ")))
                 if result.http_status == 503 then return self:aiBusy(run, method, result) end
@@ -621,6 +695,7 @@ return {
                 if not reply then return self:aiLater(run, PAUSE, "aiFill") end
                 parts = usable
             end
+            self:aiAnswered(run)
             self:aiApply(run, parts, ready.options, reply, ready.candidates)
         end
 
@@ -640,6 +715,7 @@ return {
                     logger.warn("Whereabouts: AI results refused:", summary.err)
                     return self:aiStop(run, GENERIC, true)
                 end
+                for _i, p in ipairs(parts) do run.saved[p.ch] = true end
                 run.unused = (run.unused or 0) + summary.unsupported
                 run.unanswered = (run.unanswered or 0) + (summary.unanswered or 0)
                 -- A new place: it is not pinned on any of the book's maps yet.
@@ -662,6 +738,7 @@ return {
         function Whereabouts:aiCheckPlaces(run)
             self:scanPhase(run, "checking")
             run.again = function() self:aiCheckPlaces(run) end
+            if self:aiHeld(run) then return end
             local items = ai_check.items(run.D)
             if not items[1] then return self:aiFinished(run) end
             run.checking = true
@@ -680,6 +757,7 @@ return {
                 logger.warn("Whereabouts: final check unreadable,", ai_parse.shape(result.text))
                 return self:aiStop(run, _("Gemini's final check could not be used."), true)
             end
+            self:aiAnswered(run)
             local A = ai_apply.layer(run.D)
             A.not_places, A.capitals, A.checked = refused, capitals, ai_check.VERSION
             -- Only an improvement: without it the wrong pins are off the map all the same.
@@ -705,6 +783,7 @@ return {
         function Whereabouts:aiStop(run, text, resume, google)
             if not run or self.ai ~= run then return end
             self.ai = nil
+            if run.auto and run.by_reader then self:guarded("setScanDue", false) end
             self:closeProgress()
             if run.job then pcall(run.client.cancel, run.client, run.job) end
             rest(run)
@@ -722,6 +801,9 @@ return {
         -- The first line when a scan ended too early: how much of it is done.
         -- stopped: the reader ended it, in these words.
         function Whereabouts:notComplete(run, stopped)
+            if run.rescan and run.fresh then
+                return (stopped or _("The new scan did not finish.")) .. " " .. _("The places found before are kept.")
+            end
             local n, percent = self:chapters():count(), 0
             if run.scope == "offline" then percent = self:offlinePercent(run.D, n) else percent = self:scanPercent(run.D, n) end
             if run.scope == "chapter" or run.only or (run.scope == "labels" and percent == 0) then
@@ -754,6 +836,7 @@ return {
             if self:selectingText() then return self:aiLater(run, 1, "aiFinished") end
             local watched = self.progress ~= nil
             self.ai = nil
+            if run.scope == "book" then self:guarded("setScanDue", false) end
             self:closeProgress()
             self:saveBook()
             -- Every place found, also those the spoiler guard still hides.

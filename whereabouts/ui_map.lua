@@ -24,6 +24,7 @@ local PROBLEMS = {
     gone = _("The map could not be downloaded from its address. Try again later, or look for a newer version of Whereabouts."),
     full = _("There is not enough free space for the map. Free some space, then choose Download World Map under Settings again."),
     damaged = _("The downloaded map was damaged and has been removed. Choose Download World Map under Settings to try again."),
+    old = _("This version of KOReader is too old to unpack the map. Update KOReader, then choose Download World Map under Settings."),
     install = _("The new map could not be put in place. Restart KOReader, then choose Download World Map under Settings again."),
 }
 
@@ -89,8 +90,8 @@ return {
             return true
         end
 
-        -- why (optional): what to say first.
-        function Whereabouts:mapMenuTap(why)
+        -- why (optional): what to say first. problem: "missing" when that is all it says.
+        function Whereabouts:mapMenuTap(why, problem)
             local run, files = self.map_run, self:mapDownload()
             if run and run.unpacking then return info(_("The map is being unpacked. This takes a minute or two. You can keep reading.")) end
             if run then
@@ -103,6 +104,9 @@ return {
             end
             local here = self:mapVersion()
             local size = megabytes(files.map.bytes * (1 - files.progress()))
+            if not here and (not why or problem == "missing") and self:inSetup() then
+                return self:setupMap(math.max(1, size), files.progress() > 0)
+            end
             local text
             if why then text = why
             elseif not here then text = _("Whereabouts needs its world map.")
@@ -118,12 +122,13 @@ return {
             })
         end
 
-        function Whereabouts:mapStart()
+        -- setup: as the first step of the guided setup, which then goes on.
+        function Whereabouts:mapStart(setup)
             if self.map_run then return end
             local ok, waits, connected = pcall(function()
                 local manager = require("ui/network/manager")
                 local linked = manager:isConnected()
-                return manager:willRerunWhenOnline(function() self:mapStart() end), linked
+                return manager:willRerunWhenOnline(function() self:mapStart(setup) end), linked
             end)
             if ok and waits then
                 if connected then info(_("Wi-Fi is on, but there is no internet connection yet. Try again in a moment.")) end
@@ -136,10 +141,11 @@ return {
             end
             local started, why = files.start()
             if not started then return info(PROBLEMS[why]) end
-            local run = {}
+            local run = { setup = setup }
             self.map_run = run
             UIManager:preventStandby()
-            info(_("The map is downloading. Keep reading; you'll be told when it's ready."))
+            run.said = InfoMessage:new{ text = _("The map is downloading. Keep reading; you'll be told when it's ready.") }
+            UIManager:show(run.said)
             self:mapLater(run, files.poll_seconds or POLL, "mapPoll")
         end
 
@@ -147,6 +153,7 @@ return {
         function Whereabouts:mapStop(text)
             if not self.map_run then return end
             local unpacking = self.map_run.unpacking
+            if self.map_run.said then UIManager:close(self.map_run.said) end -- else it stays above what comes next
             self.map_run = nil
             UIManager:allowStandby()
             local files = self:mapDownload()
@@ -163,7 +170,7 @@ return {
                 if ok then return end
                 logger.warn("Whereabouts: map download failed:", err)
                 err = tostring(err)
-                self:mapStop(err:find("^full") and PROBLEMS.full or PROBLEMS.damaged)
+                self:mapStop(err:find("^full") and PROBLEMS.full or err == "old" and PROBLEMS.old or PROBLEMS.damaged)
             end)
         end
 
@@ -197,7 +204,8 @@ return {
             if self.ai or self.view or self.list then return self:mapLater(run, POLL, "mapInstall") end
             self:closePack()
             if not self:mapDownload().install() then return self:mapStop(PROBLEMS.install) end
-            self:mapStop(_("The map is ready."))
+            self:mapStop(not run.setup and _("The map is ready.") or nil)
+            if run.setup then self:guarded("setupKey") end
         end
     end,
 }

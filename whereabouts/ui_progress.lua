@@ -63,9 +63,10 @@ function M.install(Whereabouts)
                 self:scanPercent(run.D, self:chapters():count()), #run.done, #run.todo)
         elseif run.scope ~= "chapter" and not run.only then
             local n = offline and run.n or run.D.ai.chapters
+            local anew = run.rescan and run.fresh -- nothing of it yet
             out[#out + 1] = BULLET .. T(_("Progress: %1%, %2 of %3 chapters done"),
-                offline and self:offlinePercent(run.D, n) or self:scanPercent(run.D, n),
-                offline and (bookdata.scan_status(run.D, n)) or bookdata.ai_done(run.D, n), n)
+                anew and 0 or offline and self:offlinePercent(run.D, n) or self:scanPercent(run.D, n),
+                anew and 0 or offline and (bookdata.scan_status(run.D, n)) or bookdata.ai_done(run.D, n), n)
         end
         if run.phase ~= "checking" and run.now and run.now[1] then
             out[#out + 1] = BULLET .. _("Current batch:")

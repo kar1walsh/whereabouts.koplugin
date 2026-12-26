@@ -53,14 +53,21 @@ function M.older(a, b)
     return false
 end
 
+-- What unzip needs of KOReader; raises where it is missing.
+local function unzipper()
+    local ffi = require("ffi")
+    local archiver = require("ffi/archiver")
+    require("ffi/loadlib")
+    return ffi, archiver, ffi.loadlib("archive", "13")
+end
+
 -- The files of a zip, read a slice at a time with KOReader's own library:
 -- each(name, size, read) is called for every file; read() gives the next bytes,
 -- nil at its end, or raises when the file is damaged.
 local function unzip(path, each)
-    local ffi = require("ffi")
-    local archiver = require("ffi/archiver")
-    require("ffi/loadlib")
-    local lib = ffi.loadlib("archive", "13")
+    -- Older versions of KOReader don't have it: nothing is wrong with the download.
+    local able, ffi, archiver, lib = pcall(unzipper)
+    if not able then error("old", 0) end
     local reader = archiver.Reader:new()
     if not reader:open(path) then error("cannot open the zip file", 0) end
     local buffer = ffi.new("char[?]", SLICE)
@@ -138,8 +145,10 @@ function M.new(opts)
         os.remove(pid)
     end
 
-    -- Starts or carries on the download. Returns true.
+    -- Starts or carries on the download. Returns true, or false and "old": this KOReader
+    -- could not unpack it.
     function D.start()
+        if not opts.unzip and not pcall(unzipper) then return false, "old" end
         local curl = opts.curl
         if curl == nil then
             local ok, pipe = pcall(io.popen, "command -v curl 2>/dev/null", "r")
@@ -214,7 +223,7 @@ function M.new(opts)
     end
 
     -- Unpacks the download beside the map in use. step() is called often and may yield.
-    -- Raises when it cannot be used: "full" or "damaged" starts the message.
+    -- Raises when it cannot be used: "full", "old" or "damaged" starts the message.
     function D.unpack(step)
         remove_folder(fresh)
         os.execute("mkdir -p " .. quote(fresh))
@@ -251,7 +260,8 @@ function M.new(opts)
         end)
         if ok then return end
         remove_folder(fresh)
-        if tostring(err):sub(1, 4) ~= "full" then os.remove(part) end
+        err = tostring(err)
+        if err:sub(1, 4) ~= "full" and err ~= "old" then os.remove(part) end
         error(err, 0)
     end
 
