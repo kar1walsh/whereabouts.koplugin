@@ -674,14 +674,18 @@ return {
         end
 
         function Whereabouts:aiChecked(run, result, items)
-            local refused, capitals
-            if not result.partial then refused, capitals = ai_check.parse(result.text, items) end
+            local refused, capitals, wrong
+            if not result.partial then refused, capitals, wrong = ai_check.parse(result.text, items) end
             if not refused then
                 logger.warn("Whereabouts: final check unreadable,", ai_parse.shape(result.text))
                 return self:aiStop(run, _("Gemini's final check could not be used."), true)
             end
             local A = ai_apply.layer(run.D)
             A.not_places, A.capitals, A.checked = refused, capitals, ai_check.VERSION
+            -- Only an improvement: without it the wrong pins are off the map all the same.
+            local ok, err = pcall(ai_check.rehome, run.D, wrong, refused,
+                { fold = self.pack.fold.fold, lookup = function(n) return self.gaz:lookup(n) end })
+            if not ok then logger.warn("Whereabouts: wrong pins not moved:", err) end
             self.book_dirty = true
             self:aiFinished(run)
         end

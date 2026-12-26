@@ -5,6 +5,7 @@
 local json = require("json")
 
 local bookdata = require("whereabouts/bookdata")
+local geo = require("whereabouts/geo")
 
 local ai_check = {}
 
@@ -114,28 +115,110 @@ function ai_check.prompt(args)
 end
 
 -- The names to take off in a reply as { [id] = true }, or nil when it is no
--- use: unreadable, most names not labelled, or it would empty the map. Then
--- the capitals of the book's time, as { [place key] = true }.
+-- use: unreadable, most names not labelled, or it would take off most of the
+-- story's own. The publisher's addresses may well outnumber those. Then the
+-- capitals of the book's time, as { [place key] = true }, and the ids of the
+-- names that are places pinned in the wrong spot.
 function ai_check.parse(text, items)
     local from = type(text) == "string" and text:find("{", 1, true)
     local to = from and text:match("^.*()}")
     if not to then return nil end
     local ok, reply = pcall(json.decode, text:sub(from, to))
     if not ok or type(reply) ~= "table" or type(reply.names) ~= "table" then return nil end
-    local out, capitals, off, answered, seen = {}, {}, 0, 0, {}
+    local out, capitals, wrong, off, credits, answered, seen = {}, {}, {}, 0, 0, 0, {}
     for _, r in pairs(reply.names) do
         local n = type(r) == "table" and tonumber(r.n)
         local item = n and items[n]
         -- The name must be the one with that number: it may have lost count.
         if item and not seen[n] and r.name == item.text and type(r.is) == "string" then
             seen[n], answered = true, answered + 1
-            if OFF[r.is:lower()] then out[item.id], off = true, off + 1 end
-            if r.is:lower() == "capital" then capitals[item.place.key] = true end
+            local is = r.is:lower()
+            if is == "credits" then out[item.id], credits = true, credits + 1
+            elseif OFF[is] then out[item.id], off = true, off + 1 end
+            if is == "wrong_pin" then wrong[item.id] = true end
+            if is == "capital" then capitals[item.place.key] = true end
         end
     end
     if answered < 0.8 * #items then return nil end
-    if #items >= 10 and off > #items / 2 then return nil end
-    return out, capitals
+    local own = #items - credits
+    if #items >= 10 and (own == 0 or off > own / 2) then return nil end
+    return out, capitals, wrong
+end
+
+-- A place belongs to the story with this many others within NEAR km.
+local ENOUGH, NEAR = 5, 600
+
+-- Whether the passage goes on to say which place of the name it is, as in
+-- "Paris, Texas".
+local function says_which(m, ctx)
+    local _, to = (m.quote or ""):find(m.text or "", 1, true)
+    local after = to and m.quote:sub(to + 1):match("^%s*,%s*(.+)")
+    if not after then return false end
+    local name = ""
+    for word in ctx.fold(after:match("^[^,%.;:]*")):gmatch("%S+") do
+        name = name == "" and word or name .. " " .. word
+        for _, row in ipairs(ctx.lookup(name)) do
+            if row.fcode == "ADM1" or row.fcode == "PCLI" then return true end
+        end
+        if select(2, name:gsub(" ", "")) >= 3 then break end
+    end
+    return false
+end
+
+-- The mentions of a wrongly pinned name, moved to the right pin when the book
+-- has it: a longer name that the passage has ("Redondo" in "Bosque Redondo"),
+-- or the one other place of the same name, if that is where the story is and
+-- the wrong pin is not. wrong, refused: { [id] = true }; ctx: fold, lookup.
+-- Returns how many moved.
+function ai_check.rehome(D, wrong, refused, ctx)
+    if not next(wrong) then return 0 end
+    local norms, good = {}, {} -- the pins that stay: { [norm] = { [key] = true } }, and { [key] = place }
+    for _, m in ipairs(D.mentions) do
+        local p = D.places[m.key]
+        if p and m.norm and bookdata.layer(m) == "ai" and not refused[ai_check.id(m.key, m.norm)]
+            and not bookdata.is_hidden(D, m.key) then
+            norms[m.norm] = norms[m.norm] or {}
+            norms[m.norm][m.key] = true
+            good[m.key] = p
+        end
+    end
+    local function company(p, but)
+        local n = 0
+        for key, q in pairs(good) do
+            if key ~= but and q.lat and q.kind ~= "country" and geo.distance_km(p.lat, p.lon, q.lat, q.lon) <= NEAR then n = n + 1 end
+        end
+        return n
+    end
+    local function only(keys)
+        local key = next(keys or {})
+        return key and not next(keys, key) and key or nil
+    end
+    local moves = {}
+    for i, m in ipairs(D.mentions) do
+        local p = D.places[m.key]
+        if p and m.norm and bookdata.layer(m) == "ai" and wrong[ai_check.id(m.key, m.norm)] and not bookdata.choice(D, m.norm)
+            and not (D.edits.split or {})[m.norm] and not bookdata.is_marked(D, m.key) then
+            local quote, longer = " " .. ctx.fold(m.quote or "") .. " ", {}
+            for norm, keys in pairs(norms) do
+                if norm ~= m.norm and (" " .. norm .. " "):find(" " .. m.norm .. " ", 1, true)
+                    and quote:find(" " .. norm .. " ", 1, true) then
+                    for key in pairs(keys) do longer[key] = true end
+                end
+            end
+            local to = only(longer)
+            if not next(longer) then
+                to = only(norms[m.norm])
+                local q = to and D.places[to]
+                if q and (not q.lat or not p.lat or says_which(m, ctx)) then to = nil end
+                local near = to and company(q, to) or 0
+                if near < ENOUGH or near <= company(p, m.key) then to = nil end
+            end
+            moves[i] = to
+        end
+    end
+    local n = 0
+    for i, key in pairs(moves) do D.mentions[i].key, n = key, n + 1 end
+    return n
 end
 
 return ai_check

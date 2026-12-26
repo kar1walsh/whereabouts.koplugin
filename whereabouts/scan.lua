@@ -2,6 +2,7 @@
 -- apply (parent side: turns results into places and mentions in the book data).
 -- Pure Lua 5.1; requires only other core modules.
 local bookdata = require("whereabouts/bookdata")
+local otherworld = require("whereabouts/otherworld")
 local rank = require("whereabouts/rank")
 
 local scan = {}
@@ -241,8 +242,9 @@ local function allowed(res, o)
         local norm = res.norm
         local person = o.people(norm) >= scan.PERSON_MIN
         local common = o.common[norm] or o.lower[norm]
-        -- A known first name is never a place on its own ("Charlotte").
-        for _, r in ipairs(o.given[norm] and {} or res.rows) do
+        -- A known first name is never a place on its own ("Charlotte"), nor is
+        -- the afterlife ("in Hell").
+        for _, r in ipairs((o.given[norm] or otherworld[norm]) and {} or res.rows) do
             -- Another name of a very big city counts only if it is a real
             -- word of five letters or more ("Saigon", not "Can" or "Mex").
             local named = (rank.named(r) and (r.is_primary == 1 or r.fcode == "PCLI"

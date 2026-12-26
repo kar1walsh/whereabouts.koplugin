@@ -7,6 +7,7 @@ local evidence = require("whereabouts/evidence")
 local fold = require("whereabouts/fold")
 local geo = require("whereabouts/geo")
 local names_in = require("whereabouts/names_in")
+local otherworld = require("whereabouts/otherworld")
 local people = require("whereabouts/people")
 local rank = require("whereabouts/rank")
 
@@ -477,6 +478,37 @@ local function named_at(rec, part, ctx)
     end
 end
 
+-- Whether text says that name is the town at place: "Hell, Michigan", "the town of Purgatory".
+local SETTLEMENT = { town = true, city = true, village = true }
+local function says_town(text, name, place, ctx)
+    local at = 1
+    while true do
+        local from, to = text:find(name, at, true)
+        if not from then return false end
+        local kind = text:sub(math.max(1, from - 12), from - 1):lower():match("(%a+)%s+of%s+$")
+        if kind and SETTLEMENT[kind] then return true end
+        local after = ctx.fold(text:sub(to + 1, to + 40)) .. " "
+        for _, region in ipairs({ place.admin1 or "", place.country_name or "" }) do
+            local norm = ctx.fold(region)
+            if norm ~= "" and after:sub(1, #norm + 1) == norm .. " " then return true end
+        end
+        at = to + 1
+    end
+end
+
+-- The afterlife is nowhere on Earth: no pin on a town of that name, nor beside
+-- a real place, unless the book has said it means a town.
+local function not_on_earth(place, rec, norm, part, ctx)
+    if not otherworld[norm] or ctx.chosen(norm) or ctx.real_towns[norm] then return false end
+    local ai = place and place.ai
+    if ai and ai.invented then return false end -- no pin until the book's own map gives one
+    if says_town(part.text, rec.name, place and place.row or ai and (ai.anchor_row or ai) or {}, ctx) then
+        ctx.real_towns[norm] = true
+        return false
+    end
+    return true
+end
+
 -- Checks one record against its part of the text. Returns an item to save,
 -- or nil and the reason when the text does not support it.
 local function check(rec, part, ctx)
@@ -512,6 +544,7 @@ local function check(rec, part, ctx)
     local place, why = locate(rec, norm, ctx)
     local full = place and place.full
     if place then place.full = nil end
+    if not_on_earth(place, rec, norm, part, ctx) then return nil, "not_on_earth" end
     -- A place of the database may well be named inside another's name.
     if not full and (inside_longer(folded, norm, ctx.answered) or inside_longer(folded, norm, ctx.settled.norms)) then return nil, "part_of_name" end
     local area = area_instead(full, norm, ctx)
@@ -896,6 +929,12 @@ function ai_apply.receive(D, reply, ctx)
     ctx.settled, ctx.passage = settled_places(D), passage
     local no_quote = {}
     ctx.chosen = function(norm) return bookdata.choice(D, norm) end
+    -- Names of the afterlife that a passage saved earlier shows to be a town.
+    ctx.real_towns = {}
+    for _, m in ipairs(D.mentions) do
+        local p = m.norm and otherworld[m.norm] and m.quote and D.places[m.key]
+        if p and says_town(m.quote, m.text, p, ctx) then ctx.real_towns[m.norm] = true end
+    end
     -- Names that speak and act in the book, from this and earlier chapters.
     ctx.characters = {}
     local signs = {}
@@ -944,7 +983,8 @@ function ai_apply.receive(D, reply, ctx)
         if ctx.step then ctx.step() end
         local rec = e.rec
         local to = by_ch[rec.ch]
-        local item = known_place(rec, to.part, to, ctx)
+        local norm = norm_of(rec.name, ctx.fold)
+        local item = (not otherworld[norm] or ctx.real_towns[norm]) and known_place(rec, to.part, to, ctx)
         if item then
             to.items[#to.items + 1] = item
         else

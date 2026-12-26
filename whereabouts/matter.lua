@@ -6,7 +6,7 @@ local TITLES = {}
 for _, t in ipairs({ "cover", "title page", "half title", "half title page", "copyright", "copyright page", "contents", "table of contents",
     "dedication", "dedication page", "acknowledgements", "acknowledgments", "notes", "endnotes", "footnotes", "notes and sources",
     "bibliography", "selected bibliography", "select bibliography", "references", "works cited", "index", "credits", "permissions",
-    "illustration credits", "image credits", "photo credits", "about the author", "about the authors", "also by the author",
+    "illustration credits", "image credits", "photo credits", "about the author", "about the authors", "about the publisher", "also by the author",
     "other titles", "praise", "newsletter", "by the same author", "footnote", "sources", "selected sources", "note on sources",
     "further reading", "picture acknowledgements", "picture credits", "list of maps", "list of illustrations", "maps and illustrations",
     "the full project gutenberg license" }) do TITLES[t] = true end
