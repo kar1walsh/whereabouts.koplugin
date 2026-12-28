@@ -541,6 +541,7 @@ function Whereabouts:showMap(pins, center, zoom, title, opts)
             home = opts.home or nil,
             first = opts.first,
             fit_zoom = opts.fit_zoom or nil,
+            steps = opts.steps or nil,
             on_hold = opts.on_hold,
             on_list = opts.on_list or function() self:guarded("openList") end,
             list_always = opts.on_list ~= nil,
@@ -691,6 +692,7 @@ function Whereabouts:openMap(scope, target, map_id, empty)
         local ok, text = pcall(self:chapters().page_text, self:chapters(), true)
         if ok and type(text) == "string" then view.page = text end
     end
+    view.at = viewmodel.with_page_names(D, view.at, view.page)
     -- A book map whose picture cannot be read gives way to the next best map.
     local picture, failed
     for _ = 1, bookdata.MAX_MAPS + 1 do
@@ -709,6 +711,7 @@ function Whereabouts:openMap(scope, target, map_id, empty)
     local center = model.target and { lon = model.target.place.lon, lat = model.target.place.lat }
     local widget = self:showMap(model.pins, center, center and LOOKUP_ZOOM, model.title, {
         views = model.views, focus = model.focus, home = model.home, fit_zoom = model.fit_zoom,
+        steps = model.steps,
         book_countries = model.countries,
         first = model.target and model.target.place.key or nil,
         -- A place added by holding goes at a real position: not on the book's map.
@@ -877,6 +880,17 @@ function Whereabouts:bookModel(D, shown_view)
     local main, clear, centre = viewmodel.main_area(in_chapter, chapter)
     local story = viewmodel.with_near(clear and main or in_chapter, pins, centre)
     local page = viewmodel.page_mentions(D, view.at, view.page)
+    local on_page = {} -- the places the page itself names, in its order
+    do
+        local drawn, seen = {}, {}
+        for _i, pin in ipairs(pins) do drawn[pin.place.key] = pin end
+        for _i, m in ipairs(page) do
+            if drawn[m.key] and not seen[m.key] then
+                seen[m.key] = true
+                on_page[#on_page + 1] = drawn[m.key]
+            end
+        end
+    end
     -- A page that names no place, or only one far from the story, also gets the
     -- last place of the story named before it, and the map opens on that.
     local earlier, none = nil, #page == 0
@@ -958,6 +972,8 @@ function Whereabouts:bookModel(D, shown_view)
         views = views,
         focus = focus or false,
         home = target and target.place or home or false,
+        -- More than one place on the page: the map offers them one after another.
+        steps = scope == "page" and #on_page > 1 and on_page or false,
         fit_zoom = scope == "page" and LOOKUP_ZOOM or false,
     }
 end
@@ -996,6 +1012,7 @@ function Whereabouts:refreshView(refit)
         if not view.widget.views and #model.pins > 0 or view.scope ~= scope then refit = true end
         view.widget:update{ pins = model.pins, title = model.title, views = model.views,
             focus = model.focus, home = model.home, fit_zoom = model.fit_zoom, refit = refit,
+            steps = model.steps,
             book_countries = model.countries }
         return model
     end
