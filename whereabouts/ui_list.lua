@@ -38,6 +38,7 @@ return {
                 local ok, page = pcall(C.page_text, C, true)
                 text = ok and type(page) == "string" and page or nil
             end
+            at = viewmodel.with_page_names(D, at, text)
             local pins = self:addSymbols(D, viewmodel.book_map(D, at))
             local page = viewmodel.page_mentions(D, at, text or "")
             local shown = viewmodel.counted(D, at, pins, page, self.list_scope or "book")

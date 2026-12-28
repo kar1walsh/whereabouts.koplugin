@@ -139,6 +139,9 @@ function viewmodel.visible(D, at, which)
         if wanted and at.on_map and bookdata.is_hidden(D, m.key) then wanted = false end
         if wanted and trusted(D, m, at) then out[#out + 1] = m end
     end
+    for _, m in ipairs(at.named or {}) do
+        if not (at.on_map and bookdata.is_hidden(D, m.key)) then out[#out + 1] = m end
+    end
     return out
 end
 
@@ -192,6 +195,45 @@ function viewmodel.page_mentions(D, at, text)
     end
     local out = {}
     for _, hit in ipairs(names_in.find(text, names)) do out[#out + 1] = { key = keys[hit.name], from = hit.from, to = hit.to } end
+    return out
+end
+
+-- at, for the page whose text is given. A scan records a name about once a chapter, at
+-- a sentence that may be further on than the page: a name the page has is read all the
+-- same, so it counts here, without the sentence recorded for it. D is left as it is.
+function viewmodel.with_page_names(D, at, text)
+    local out = {}
+    for k, v in pairs(at) do out[k] = v end
+    out.named = nil
+    if not at.guard or (text or "") == "" then return out end
+    local all = {}
+    for k, v in pairs(out) do all[k] = v end
+    all.guard = false
+    local function changed(source)
+        return source == "ai" and bookdata.list_changed(D, "ai", at.chapters)
+            or source == "scan" and bookdata.list_changed(D, "offline", at.chapters)
+    end
+    -- Without the guard nothing says whether the chapters are still the scanned ones.
+    if changed("scan") then all.offline = false end
+    local seen, later, names = {}, {}, {}
+    for _, m in ipairs(viewmodel.visible(D, out)) do seen[names_in.one_spaced(m.text or "")] = true end
+    for _, m in ipairs(viewmodel.visible(D, all)) do
+        local name = names_in.one_spaced(m.text or "")
+        if #name > 1 and D.places[m.key] and not seen[name] and not later[name] and not changed(m.source) then
+            later[name] = m
+            names[#names + 1] = name
+        end
+    end
+    local named = {}
+    for _, hit in ipairs(names_in.find(names_in.one_spaced(text), names)) do
+        local m = later[hit.name]
+        if m then
+            later[hit.name] = nil
+            named[#named + 1] = { key = m.key, text = m.text, norm = m.norm, source = m.source,
+                ch = at.pos.ch, off = at.pos.off }
+        end
+    end
+    out.named = named
     return out
 end
 

@@ -593,7 +593,7 @@ return {
                 end
                 return
             end
-            if self:pinPlaces() then self:showProgress() end
+            self:pinPlaces()
         end
 
         -- The last step of a scan: pins the places found on the book's own maps.

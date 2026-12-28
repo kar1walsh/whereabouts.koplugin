@@ -204,7 +204,6 @@ function M.install(Whereabouts)
         self.ai = run
         self:scanPhase(run, "offline")
         self:aiLater(run, 0.1, "offlineNext")
-        self:showProgress()
     end
 
     -- One chapter: its text, the names in it, and what they mean.

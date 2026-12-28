@@ -801,7 +801,7 @@ end
 -- mentions of that place. Not a name with two places (unless nearly all of its mentions
 -- are one of them), one that is also somebody's, or one the reader has decided about.
 -- Returns how many.
-local FILL = { skipped = 1, rejected = 2, mismatch = 2 } -- chapters that must have it
+local FILL = { skipped = 1, rejected = 2, mismatch = 2, alone = 1 } -- chapters that must have it
 local MOSTLY = 5 -- times as many mentions as all the others together
 local function bare(norm)
     return (norm:gsub("^the (.)", "%1"))
@@ -815,6 +815,21 @@ local function by_itself(quote, name)
     if not from then return true end
     local before = quote:sub(1, from - 1):match("(%u%l+) $")
     return not (before and PART_OF[before:lower()]) and not quote:find("^ %u%l", to + 1)
+end
+-- A name Gemini placed but whose chapter has no "in" or "to" to show for it ("alone"):
+-- another chapter that has one is enough, unless it reads as something else here: part of
+-- a longer name ("Little Colorado", "Casa dei Priolo"), a person's, an everyday word.
+local JOINS = { de = true, dei = true, del = true, della = true, di = true, da = true, von = true, van = true }
+local OFTEN = 3 -- chapters that must have a place the database does not know
+local function stands_alone(u, k, D)
+    if type(u.quote) ~= "string" or common_words()[bare(u.norm)] then return false end
+    if u.name:find("'s$") or u.name:find("\226\128\153s$") then return false end
+    if not (D.places[k.key] or {}).id and k.n < OFTEN then return false end
+    local from, to = u.quote:find(u.name, 1, true)
+    if not from then return false end
+    local before, after = u.quote:sub(1, from - 1):match("([%w\128-\255]+)[ \t]$"), u.quote:sub(to + 1)
+    if after:find("^['’]s") or after:find("^\226\128\153s") then return false end
+    return not before or not (JOINS[before] or before:find("^%u%l"))
 end
 function ai_apply.fill_in(D)
     local A = D.ai
@@ -852,7 +867,7 @@ function ai_apply.fill_in(D)
             local need = u.why and FILL[u.why] or not u.why and k and k.invented and 1
             if k and k.key and by_itself(u.quote, u.name) and need and k.n >= need and signs < bookdata.MIN_SIGNS and signs * MOSTLY <= k.total
                 and not bookdata.is_removed(D, u.norm) and not bookdata.choice(D, u.norm)
-                and not (D.edits.split or {})[u.norm] then
+                and not (D.edits.split or {})[u.norm] and (u.why ~= "alone" or stands_alone(u, k, D)) then
                 bookdata.add_mention(D, { key = k.key, text = u.name, norm = u.norm, ch = ch, off = u.off,
                     source = "ai", quote = u.quote, quote_off = u.quote_off, times = 1 })
                 filled = filled + 1

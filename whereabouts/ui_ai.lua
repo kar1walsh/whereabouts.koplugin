@@ -261,7 +261,7 @@ return {
             local low, top = math.max(1, est.low) + last + #unpinned, high + last + #maps
             local range = low < top and T(_("%1 to %2 requests"), low, top)
                 or (top == 1 and _("1 request") or T(_("%1 requests"), top))
-            lines[2] = T(_("About %1."), range)
+            lines[2] = T(_("About %1."), range) .. " " .. _("It runs in the background while you read.")
             UIManager:show(ConfirmBox:new{
                 text = table.concat(lines, "\n\n"),
                 ok_text = _("Scan"),
@@ -271,7 +271,8 @@ return {
             })
         end
 
-        -- auto: by itself (Auto Scan), so only a small line says so.
+        -- In the background, without a word until it has finished or failed: the menu shows how far it is, and tapping it
+        -- there opens the progress screen. auto: by itself (Auto Scan).
         function Whereabouts:aiStart(scope, todo, again, max, auto)
             if self.ai or not self:chapters():supported() then return end
             local ok, waits, connected = pcall(function()
@@ -302,8 +303,6 @@ return {
             self:scanPhase(run, "key")
             self:aiLater(run, 0.1, "aiCheckKey")
             run.auto = auto
-            if not auto then return self:showProgress() end
-            UIManager:show(require("ui/widget/notification"):new{ text = _("Scanning this book for places…") })
         end
 
         -- Replaced by the specs.
@@ -629,7 +628,7 @@ return {
         end
 
         -- Google is busy: waits, still awake, and sends the same request again.
-        -- The reader sees Google's own message and which try comes next.
+        -- The progress screen, when that is open, says so in Google's own words.
         function Whereabouts:aiBusy(run, method, result)
             if method ~= "aiFill" then run.sent = run.sent - 1 end -- nothing came of it
             run.busy = (run.busy or 0) + 1
@@ -640,13 +639,7 @@ return {
             self:scanPhase(run, "busy")
             local wait = BUSY_WAIT[run.busy]
             run.said, run.retry_at = result.error, os.time() + wait
-            -- The progress screen says it, when that is open.
-            if self.progress then
-                self:showProgress()
-            else
-                UIManager:show(InfoMessage:new{ timeout = 8, text = self:withoutKey(result.error) .. "\n\n"
-                    .. T(_("Trying again in %1 seconds (%2 of %3)."), wait, run.busy, BUSY_TRIES) })
-            end
+            if self.progress then self:showProgress() end
             self:aiLater(run, wait, "aiAgain")
         end
 

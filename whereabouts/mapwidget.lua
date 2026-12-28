@@ -128,6 +128,15 @@ function MapWidget:init()
     elseif not self:_fitView() then
         self:_setView(0, 0, WORLD_ZOOM)
     end
+    -- A page with several places opens on the first; Show on Map on the one chosen.
+    if self.steps then
+        if center then
+            self.step = self:_stepOf(self.first) or 1
+            self.stand_out = self:_stepOf(self.first) and self.first or nil
+        else
+            self:_goStep(1)
+        end
+    end
     self:_render()
 end
 
@@ -657,6 +666,8 @@ function MapWidget:_overlays()
         local mi_x = math.max(0, s.mi_w - math.floor((thick + mi_w) / 2))
         local b = { x = margin, h = 2 * (letters + gap) + thick, w = math.max(long, km_x + km_w, mi_x + mi_w) }
         b.y = self.map_h - margin - b.h
+        -- The card that goes through the page's places has the bottom to itself.
+        if self.steps then b.y = b.y - Screen:scaleBySize(52) - margin end
         b.paint = function(bb)
             local mid = b.y + letters + gap
             local function lines(colour, d)
@@ -708,8 +719,9 @@ function MapWidget:_paintNote(bb, x, y)
     local w, h = math.max(above_w, text_w) + 2 * side, above_h + text_h + 2 * edge
     local left, top = math.floor((self.map_w - w) / 2), self.map_h - margin - h
     -- Over the scale there is no room beside it: above it then.
+    if self.steps_box then top = self.steps_box.y - margin - h end
     local scale = self.scale_box
-    if scale and left < scale.x + scale.w + margin then top = scale.y - margin - h end
+    if scale and left < scale.x + scale.w + margin then top = math.min(top, scale.y - margin - h) end
     left, top = x + left, y + top
     local r = Screen:scaleBySize(14)
     bb:paintRoundedRect(left, top, w, h, Blitbuffer.COLOR_BLACK, r)
@@ -796,6 +808,12 @@ function MapWidget:_render()
     local boxes, overlays = {}, self:_overlays()
     for i, b in ipairs(overlays) do boxes[i] = b end
     self.scale_box = overlays[1]
+    -- And of the card at the bottom.
+    if self.steps then
+        local h, margin = Screen:scaleBySize(52), Screen:scaleBySize(8)
+        local w = math.min(self.map_w - 2 * margin, Screen:scaleBySize(320))
+        boxes[#boxes + 1] = { x = math.floor((self.map_w - w) / 2), y = self.map_h - h - margin, w = w, h = h }
+    end
     -- Pin labels also stay clear of every marker, but the places named most are labelled in any case.
     local labels = {}
     for i, box in ipairs(boxes) do labels[i] = box end
@@ -871,6 +889,8 @@ function MapWidget:_render()
         if b.free then b.free() end
     end
     self.card_box = self.card and require("whereabouts/mapcard").paint(bb, self.card, self.map_w, self.map_h, Screen:scaleBySize(12))
+    self.steps_box = self.steps and require("whereabouts/mapsteps").paint(bb, self.steps, self.step, self.map_w,
+        self.map_h, Screen:scaleBySize(8)) or nil
 end
 
 -- Hides the places, or shows them again.
@@ -965,13 +985,46 @@ end
 -- about it at the bottom (see mapcard), until the reader moves on.
 local GO_ZOOM = { country = 4, region = 5, water = 5 }
 function MapWidget:goTo(place, symbol, card)
+    -- Gone to from the list: the card of the page's places follows.
+    if self.steps and not card then self.step = self:_stepOf(place.key) or self.step end
     self.first = place.key
-    self.card, self.stand_out = card, card and place.key or nil
+    self.card, self.stand_out = card, (card or self:_stepOf(place.key)) and place.key or nil
     if card then self.hide_pins = false end
     self:_setPins(self.pins)
     self:_setView(place.lon, place.lat, GO_ZOOM[symbol] or 6)
     self.moved = true
     self:_refresh()
+end
+
+-- To the next place the page names (by -1: the one before), round and round.
+function MapWidget:stepBy(by)
+    local n = #self.steps
+    self.step = self.step and (self.step - 1 + by) % n + 1 or (by > 0 and 1 or n)
+    self.hide_pins = false
+    self:_goStep(self.step)
+    self:_refresh()
+    return true
+end
+
+-- Which of the page's places has this key, or nil.
+function MapWidget:_stepOf(key)
+    for i, pin in ipairs(self.steps or {}) do
+        if pin.place.key == key then return i end
+    end
+end
+
+-- Centres the map on the page's i-th place and makes it stand out.
+function MapWidget:_goStep(i)
+    local pin = self.steps[i]
+    self.step, self.first, self.stand_out = i, pin.place.key, pin.place.key
+    self:_setPins(self.pins)
+    self:_setView(pin.place.lon, pin.place.lat, GO_ZOOM[pin.symbol] or 6)
+    self.moved = true
+end
+
+function MapWidget:_onSteps(pos)
+    local b = self.steps and self.steps_box
+    return b and pos.x >= b.x and pos.x < b.x + b.w and pos.y >= b.y and pos.y < b.y + b.h and b or nil
 end
 
 function MapWidget:_dropCard()
@@ -1009,6 +1062,21 @@ function MapWidget:update(args)
     for _i, field in ipairs({ "bold_labels", "fade_switch", "fade_map", "scale", "book_countries" }) do
         if args[field] ~= nil then self[field] = args[field] end
     end
+    local first_step
+    if args.steps ~= nil then
+        -- The same page again (a place was changed): stays at the place gone to.
+        local at, was = self.steps and self.steps[self.step].place.key, self.step
+        if at and self.stand_out == at then self.stand_out = nil end
+        self.steps, self.step = args.steps or nil, nil
+        if self.steps then
+            if at then
+                self.step = self:_stepOf(at) or math.min(was, #self.steps)
+                self.stand_out = self.steps[self.step].place.key
+            else
+                first_step = true -- Page view anew: on to its first place
+            end
+        end
+    end
     for _i, field in ipairs({ "focus", "home", "fit_zoom" }) do
         if args[field] ~= nil then self[field] = args[field] or nil end
     end
@@ -1017,6 +1085,7 @@ function MapWidget:update(args)
     else
         self:_constrain()
     end
+    if first_step then self:_goStep(1) end
     self:_refresh()
     return true
 end
@@ -1051,6 +1120,10 @@ end
 
 function MapWidget:onSwipe(_, ges)
     self.pan_from = nil
+    -- Across the card: on to the next place, as a page is turned.
+    if self:_onSteps(ges.pos) and (ges.direction == "west" or ges.direction == "east") then
+        return self:stepBy(ges.direction == "west" and 1 or -1)
+    end
     return self:_drag(ges.pos, ges.end_pos or ges.pos)
 end
 
@@ -1060,13 +1133,19 @@ function MapWidget:onPan(_, ges)
     local rel = ges.relative
     if not rel then return false end
     local from = { x = ges.pos.x - rel.x, y = ges.pos.y - rel.y }
-    self.pan_from = from.y < self.map_h and from or nil
+    self.pan_from = from.y < self.map_h and not self:_onSteps(from) and from or nil
     return self.pan_from ~= nil
 end
 
 function MapWidget:onPanRelease(_, ges)
     local from = self.pan_from
     self.pan_from = nil
+    -- A slow swipe across the card: onPan leaves it alone.
+    local rel = ges.relative
+    if not from and rel and self:_onSteps({ x = ges.pos.x - rel.x, y = ges.pos.y - rel.y })
+        and math.abs(rel.x) > math.abs(rel.y) then
+        return self:stepBy(rel.x < 0 and 1 or -1)
+    end
     return from ~= nil and self:_drag(from, ges.pos)
 end
 
@@ -1114,6 +1193,13 @@ function MapWidget:onTap(_, ges)
     if card and self.on_shuffle and ges.pos.x >= card.x and ges.pos.x < card.x + card.w
         and ges.pos.y >= card.y and ges.pos.y < card.y + card.h then
         self.on_shuffle()
+        return true
+    end
+    local bar = self:_onSteps(ges.pos)
+    if bar then
+        if ges.pos.x < bar.x + bar.arrow_w then return self:stepBy(-1) end
+        if ges.pos.x >= bar.x + bar.w - bar.arrow_w or not self.step then return self:stepBy(1) end
+        if self.on_pin_tap then self.on_pin_tap(self.steps[self.step]) end
         return true
     end
     local best, best_d2
