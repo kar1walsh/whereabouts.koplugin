@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.8.2
+
+**Fixed**
+- In a long chapter, a place Gemini passed over near the start and placed further on is now known from where the text first names it. Before, Spoiler Guard hid it until the later passage. Books you have already scanned need a new scan for this one.
+- A big city named together with a known place of the same country, as in "Leeds and London", now counts as a place without "in" or "to" before it.
+- An invented place goes to the county the book itself names right after it, as in "Casterbridge, Dorset", when it was pinned somewhere else. The final check no longer takes such a place off the map for a wrong pin.
+- The last two also put right books you have already scanned, when you open their map.
+
+**Changed**
+- KOReader's log (`crash.log`) now has a line for every Gemini request of a scan: the model, what it was for and whether it was answered. It helps when Google says that a daily limit is reached. Your key and the book's text are not in these lines.
+
 ## 2.8.1
 
 **New**
