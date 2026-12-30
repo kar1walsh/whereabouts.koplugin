@@ -613,6 +613,12 @@ return {
                 return self:aiLater(run, run.job.poll_seconds or POLL, "aiPoll", job, method, ...)
             end
             run.job, run.slept = nil, nil
+            -- Every request, also one that went well: Google's daily limits are per model.
+            local what = ({ aiReply = "chapters", aiChecked = "final check", aiMapRead = "book's map" })[method]
+            if what then
+                logger.info("Whereabouts: Gemini request:", method == "aiReply" and self:geminiModel() or self:checkModel(),
+                    what, result.ok and "answered" or "failed " .. tostring(result.http_status or ""))
+            end
             if not result.ok then
                 logger.warn("Whereabouts: request failed:", (self:withoutKey(result.detail or result.error):gsub("[%z\1-\31\127-\255]", " ")))
                 if result.http_status == 503 then return self:aiBusy(run, method, result) end
@@ -754,8 +760,11 @@ return {
             local A = ai_apply.layer(run.D)
             A.not_places, A.capitals, A.checked = refused, capitals, ai_check.VERSION
             -- Only an improvement: without it the wrong pins are off the map all the same.
-            local ok, err = pcall(ai_check.rehome, run.D, wrong, refused,
-                { fold = self.pack.fold.fold, lookup = function(n) return self.gaz:lookup(n) end })
+            local ctx = { fold = self.pack.fold.fold, lookup = function(n) return self.gaz:lookup(n) end }
+            local ok, err = pcall(function()
+                ai_apply.keep_where_the_book_says(run.D, wrong, refused, ctx)
+                ai_check.rehome(run.D, wrong, refused, ctx)
+            end)
             if not ok then logger.warn("Whereabouts: wrong pins not moved:", err) end
             self.book_dirty = true
             self:aiFinished(run)

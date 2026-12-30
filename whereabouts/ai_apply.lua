@@ -610,6 +610,7 @@ local function ai_place(D, item)
         local same = p.norm == item.norm
             or (not anchor and fields.name ~= nil and (p.name or ""):lower() == fields.name:lower())
         if p.ai and same and not p.invented and p.fictional == (anchor ~= nil) then
+            if anchor and p.by_book then return key end -- the book has said where it is
             -- An ocean is one place, wherever in it the position given is.
             if not anchor and ((p.name or "") .. (fields.name or "")):lower():find("ocean", 1, true) then return key end
             -- The anchor may change from chapter to chapter; the place does not.
@@ -751,6 +752,50 @@ local function overlooked(part, items, rejected, ctx)
     return out
 end
 
+-- Listed names Gemini said nothing about in a part of a long chapter, without a
+-- word such as "in" before them: no use alone, but another part may place them.
+local function passed_over(part, items, answered, ctx)
+    local out, have = {}, {}
+    for _, item in ipairs(items) do have[item.norm] = true end
+    for _, c in ipairs(ctx.candidates or {}) do
+        local at = c.at and c.at[part.ch]
+        -- Not "London Road": part of a longer name.
+        if at and not have[c.norm] and not answered[c.norm] and not part.text:find("^ %u%l", at.stop + 1)
+            and not people.doubt(part.text, at.start, at.stop, ctx, c.options and c.options[1]) then
+            local quote, stop = passage(part.text, at.start, at.stop)
+            out[#out + 1] = { norm = c.norm, text = c.text, off = part.off + stop, quote = quote, why = "passed" }
+        end
+    end
+    return out
+end
+
+-- The parts of a chapter together: a place named before the passage Gemini chose is
+-- known from there on, or the spoiler guard would hide it from a reader who has met it.
+local function earlier_uses(items)
+    local accepted, out = {}, {}
+    for _, item in ipairs(items) do
+        if item.accepted and item.place then
+            local a = accepted[item.norm]
+            local p = item.place
+            local id = p.key or p.row and "g" .. tostring(p.row.id) or p.ai and p.ai.name or ""
+            if not a then accepted[item.norm] = { item = item, off = item.off, id = id }
+            else
+                a.off = math.min(a.off, item.off)
+                if a.id ~= id then a.two = true end -- one name, two places: which one is not known
+            end
+        end
+    end
+    for _, item in ipairs(items) do
+        local a = accepted[item.norm]
+        if a and not a.two and item.off < a.off and (item.why == "passed" or item.why == "alone" or item.why == "skipped") then
+            out[#out + 1] = { norm = item.norm, text = item.text, off = item.off, quote = item.quote, accepted = true, place = a.item.place, times = 1 }
+        elseif item.why ~= "passed" then
+            out[#out + 1] = item
+        end
+    end
+    return out
+end
+
 -- What became of Gemini's answers for a chapter, kept until that chapter is
 -- scanned again (names and reasons, no text): answers the text did not
 -- support, names it rejected, and listed names it left out. Each is one
@@ -880,11 +925,126 @@ function ai_apply.fill_in(D)
     return filled
 end
 
--- Puts right what earlier versions saved: see fill_in and town_instead. ctx: lookup,
+-- "Leeds and London": a big city named together with a place of the same country
+-- is a place too, though no "in" or "to" shows it. Returns how many were added.
+local function together(quote, name, other)
+    for _, word in ipairs({ " and ", " or " }) do
+        for i, pair in ipairs({ name .. word .. other, other .. word .. name }) do
+            local from, to = quote:find(pair, 1, true)
+            -- Not "Mary Leeds and London", nor "London and Leeds Road".
+            if from and not quote:sub(1, from - 1):find("%u[%w\128-\255]*[ \t]$") and not quote:find("^[ \t]+%u", to + 1)
+                and not quote:find("^[%w\128-\255]", to + 1) and (i == 1 or not quote:find("^['\226]", to + 1)) then return true end
+        end
+    end
+    return false
+end
+local function join_in(D, ctx)
+    local A, added = D.ai, 0
+    if type(A) ~= "table" or type(A.unresolved) ~= "table" then return 0 end
+    for ch, list in pairs(A.unresolved) do
+        local left = {}
+        for _, u in ipairs(list) do
+            local row
+            if u.why == "alone" and type(u.quote) == "string" and u.norm and not common_words()[u.norm] and not (ctx.given or {})[u.norm]
+                and ((A.characters or {})[u.norm] or 0) == 0 and not bookdata.is_removed(D, u.norm) and not bookdata.choice(D, u.norm)
+                and not (D.edits.split or {})[u.norm] then
+                for _, r in ipairs(ctx.lookup(u.norm)) do
+                    if not row and r.is_primary == 1 and rank.strong(r) and ctx.fold(r.name or "") == u.norm then row = r end
+                end
+            end
+            local found = false
+            for _, m in ipairs(row and D.mentions or {}) do
+                local p = D.places[m.key]
+                if m.ch == ch and p and p.id and p.country == row.country and m.text and m.norm ~= u.norm and bookdata.layer(m) == "ai"
+                    and not (A.not_places or {})[m.key .. "|" .. (m.norm or "")] and together(u.quote, u.name, m.text) then
+                    found = true
+                    break
+                end
+            end
+            if found then
+                bookdata.add_mention(D, { key = bookdata.add_place(D, plain(row)), text = u.name, norm = u.norm, ch = ch, off = u.off,
+                    source = "ai", quote = u.quote, quote_off = u.quote_off, times = 1 })
+                added = added + 1
+            else
+                left[#left + 1] = u
+            end
+        end
+        A.unresolved[ch] = left[1] and left or nil
+    end
+    return added
+end
+
+-- The county a book itself puts an invented place in, as in "Casterbridge, Dorset", when
+-- it names just one: a database row. Not a whole country or state (nowhere in
+-- particular), nor one of a list ("Casterbridge, Dorset and Kent").
+local COUNTY = 100 -- km from the middle of a county that may still be in it
+local function county_of(D, p, ctx)
+    local names, seen, county = {}, {}, nil
+    for _, m in ipairs(D.mentions) do
+        if m.key == p.key and m.text and not seen[m.text] then seen[m.text], names[#names + 1] = true, m.text end
+    end
+    for _, m in ipairs(names[1] and D.mentions or {}) do
+        for _, name in ipairs(type(m.quote) == "string" and names or {}) do
+            local _, to = m.quote:find(name .. ", ", 1, true)
+            local rest = to and m.quote:sub(to + 1) or ""
+            local words = rest:match("^%u[%w'-]*") and rest:match("^%u[%w'-]* %u[%w'-]*") or nil
+            for _, area in ipairs({ words or false, rest:match("^%u[%w'-]*") or false }) do
+                local after = area and rest:sub(#area + 1)
+                local found
+                if area and not after:find("^ and %u") and not after:find("^ or %u") and not after:find("^, %u") then
+                    for _, row in ipairs(ctx.lookup(ctx.fold(area))) do
+                        if not found and row.kind == "region" and row.fcode ~= "ADM1" and row.fcode ~= "PCLI" and row.lat
+                            and row.country == p.country and ctx.fold(row.name or "") == ctx.fold(area) then found = row end
+                    end
+                end
+                if found then
+                    if county and county.id ~= found.id then return nil end
+                    county = found
+                    break
+                end
+            end
+        end
+    end
+    return county
+end
+
+local function by_gemini(D, p)
+    return p.ai and p.fictional and not p.invented and p.lat and not bookdata.is_marked(D, p.key)
+end
+
+-- Moves the invented places that Gemini put outside the county the book names. What the
+-- final check said was about the old pin. Returns how many moved.
+local function to_county(D, ctx)
+    local refused, n = (D.ai or {}).not_places or {}, 0
+    for key, p in pairs(D.places) do
+        local row = by_gemini(D, p) and not p.by_book and county_of(D, p, ctx)
+        if row and geo.distance_km(p.lat, p.lon, row.lat, row.lon) > COUNTY then
+            p.lat, p.lon = bookdata.beside(D, row)
+            p.anchor, p.country_name, p.admin1, p.by_book = row.name, row.country_name, row.admin1, true
+            for _, m in ipairs(D.mentions) do
+                if m.key == key and m.norm then refused[key .. "|" .. m.norm] = nil end
+            end
+            n = n + 1
+        end
+    end
+    return n
+end
+
+-- After the final check: an invented place pinned where the book itself puts it is not
+-- taken off for a wrong pin. wrong, refused: { [id] = true }, see ai_check.parse.
+function ai_apply.keep_where_the_book_says(D, wrong, refused, ctx)
+    for id in pairs(wrong) do
+        local p = D.places[id:match("^(.-)|") or ""]
+        local row = p and by_gemini(D, p) and county_of(D, p, ctx)
+        if row and geo.distance_km(p.lat, p.lon, row.lat, row.lon) <= COUNTY then refused[id] = nil end
+    end
+end
+
+-- Puts right what earlier versions saved: see fill_in, join_in, to_county and town_instead. ctx: lookup,
 -- fold. Returns whether anything changed.
 function ai_apply.repair(D, ctx)
     if type(D.ai) ~= "table" then return false end
-    local changed = ai_apply.fill_in(D) > 0
+    local changed = join_in(D, ctx) + ai_apply.fill_in(D) + to_county(D, ctx) > 0
     local touched = {}
     for _, key in pairs(D.edits.resolved) do touched[key] = true end
     for _, to in pairs(D.edits.split or {}) do
@@ -1010,6 +1170,9 @@ function ai_apply.receive(D, reply, ctx)
     for _, to in pairs(by_ch) do
         if ctx.step then ctx.step() end
         for _, item in ipairs(overlooked(to.part, to.items, to.rejected_norms, ctx)) do to.items[#to.items + 1] = item end
+        if (to.part.parts or 1) > 1 then
+            for _, item in ipairs(passed_over(to.part, to.items, to.answered, ctx)) do to.items[#to.items + 1] = item end
+        end
     end
     -- A town with nothing to show for it in one chapter, but plainly a place in another.
     for _, to in pairs(by_ch) do
@@ -1078,6 +1241,7 @@ function ai_apply.receive(D, reply, ctx)
             end
             items = all
         end
+        if (part.part or 1) > 1 and part.part == part.parts then items = earlier_uses(items) end
         if (part.part or 1) < (part.parts or 1) then
             A.partial[part.ch] = { parts = part.parts, parts_done = part.part or 1, items = items, unanswered = skip or nil }
         elseif skip then
@@ -1087,7 +1251,8 @@ function ai_apply.receive(D, reply, ctx)
             save_chapter(D, part.ch, items, summary, ctx.ignored or {})
         end
     end
-    local filled = ai_apply.fill_in(D)
+    local filled = join_in(D, ctx) + ai_apply.fill_in(D)
+    to_county(D, ctx)
     summary.places, summary.unresolved = summary.places + filled, math.max(0, summary.unresolved - filled)
     return summary
 end
