@@ -109,6 +109,7 @@ return {
                 self:sleepScreenHere() and { text = _("Map Sleep Screen"), sub_item_table_func = function() return self:sleepMenu() end }
                     or self:endMapItem(),
                 { text = _("Atlas Settings"), sub_item_table_func = function() return self:atlasMenu() end },
+                -- The switches, the shortest name first.
                 {
                     text = _("Map Scale"),
                     help_text = _("Kilometres and miles in the corner of the world map. A book's own maps have none."),
@@ -118,16 +119,6 @@ return {
                         self.settings:flush()
                         local view = self.view
                         if view and view.widget then view.widget:update{ scale = self:mapScale() } end
-                    end,
-                },
-                {
-                    text = _("Bold Place Names"),
-                    checked_func = function() return self.settings:isTrue("bold_names") end,
-                    callback = function()
-                        self.settings:saveSetting("bold_names", not self.settings:isTrue("bold_names"))
-                        self.settings:flush()
-                        local view = self.view
-                        if view and view.widget then view.widget:update{ bold_labels = self.settings:isTrue("bold_names") } end
                     end,
                 },
                 {
@@ -142,6 +133,26 @@ return {
                         self.settings:flush()
                         local view = self.view
                         if view and view.widget then view.widget:update{ fade_switch = show, fade_map = false } end
+                    end,
+                },
+                {
+                    text = _("Page View Places"),
+                    help_text = _("When a page names more than one place, Page view opens on the first, with a card at the bottom of the map to go from one to the next. Turned off, it opens where most of the places are, and the target button shows them all."),
+                    checked_func = function() return self:pageCard() end,
+                    callback = function()
+                        self.settings:saveSetting("page_card", not self:pageCard())
+                        self.settings:flush()
+                        self:refreshView()
+                    end,
+                },
+                {
+                    text = _("Bold Place Names"),
+                    checked_func = function() return self.settings:isTrue("bold_names") end,
+                    callback = function()
+                        self.settings:saveSetting("bold_names", not self.settings:isTrue("bold_names"))
+                        self.settings:flush()
+                        local view = self.view
+                        if view and view.widget then view.widget:update{ bold_labels = self.settings:isTrue("bold_names") } end
                     end,
                 },
                 {
