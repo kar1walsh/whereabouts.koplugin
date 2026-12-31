@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.8.4
+
+**Changed**
+- When Google refuses an API key, the message now also says so in plain words and what to do about it. Before, it showed only Google's own text about an "OAuth 2 access token". A new key can take a minute to start working.
+- When My Atlas is empty, it now says that only places Gemini found come into it, and that places found by **Scan Offline** do not.
+- The README says that the API key setting is only there while a book is open.
+
 ## 2.8.3
 
 **New**
