@@ -508,6 +508,12 @@ function Whereabouts:lastMentioned()
     return self.settings:readSetting("last_mentioned") ~= false
 end
 
+-- Whether Page view has the card that goes from one of the page's places to the next:
+-- yes, until the reader turns it off. Then it opens where most of them are.
+function Whereabouts:pageCard()
+    return self.settings:readSetting("page_card") ~= false
+end
+
 -- The view the map opens on: "page", "chapter" or "book" (Settings, Map Opens On).
 -- nil (Default): the page, or the chapter or book when there is nothing to show.
 function Whereabouts:openOn()
@@ -974,7 +980,7 @@ function Whereabouts:bookModel(D, shown_view)
         focus = focus or false,
         home = target and target.place or home or false,
         -- More than one place on the page: the map offers them one after another.
-        steps = scope == "page" and #on_page > 1 and on_page or false,
+        steps = scope == "page" and self:pageCard() and #on_page > 1 and on_page or false,
         fit_zoom = scope == "page" and LOOKUP_ZOOM or false,
     }
 end

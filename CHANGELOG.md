@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.8.5
+
+**New**
+- **Settings → Page View Places** turns the card at the bottom of Page view on or off. It is on at first. When it is off, the map opens where most of the page's places are, and the target button shows them all.
+
+**Changed**
+- The on/off settings are in a tidier order.
+
 ## 2.8.4
 
 **Changed**
