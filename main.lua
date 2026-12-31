@@ -946,9 +946,10 @@ function Whereabouts:bookModel(D, shown_view)
     -- Said when the map opens on a place that is not on the page. Nothing is said when
     -- the reader has turned Last Place Mentioned off.
     local note
+    local none_here = bookdata.refused_share(D, view.at.pos.ch) == 1 and _("Gemini would not read this chapter")
+        or _("No places in this chapter so far")
     if empty then
-        note = self:lastMentioned() and { text = scope == "page" and _("No places on this page")
-            or _("No places in this chapter so far") } or nil
+        note = self:lastMentioned() and { text = scope == "page" and _("No places on this page") or none_here } or nil
     elseif scope == "page" and earlier and not target then
         for _i, pin in ipairs(shown.page) do
             if pin.place.key == earlier.key then
@@ -958,7 +959,7 @@ function Whereabouts:bookModel(D, shown_view)
         end
     elseif scope == "chapter" and chapter_earlier and #shown.chapter > 0 then
         local pin = shown.chapter[1]
-        note = { above = _("No places in this chapter so far"), text = _("Last Place Mentioned:"),
+        note = { above = none_here, text = _("Last Place Mentioned:"),
             name = pin.label or pin.place.name }
     end
     local home = viewmodel.latest(D, view.at, focus or scope == "book" and story or shown[scope], page)

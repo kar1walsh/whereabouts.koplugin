@@ -1,5 +1,20 @@
 # Changelog
 
+## 2.8.3
+
+**New**
+- A book can now be finished when Gemini refuses to read part of it because of what is in it. Before, one refused chapter kept the map at Not Complete for ever.
+  - What is refused is asked for again, in smaller pieces, so one chapter does not hold back the others sent with it. Only what Gemini refuses twice by itself is passed over.
+  - A chapter that was passed over still gets pins: your device looks in it for places that Gemini found in the other chapters. A place named only in that chapter will be missing.
+  - The message at the end says which chapter Gemini would not read. To ask for it again, open it and choose **Scan Chapter**.
+  - This can add up to 20 requests to a scan. Past that, it asks you first.
+- If Gemini refuses the final check, it is asked once more with only the place names. If it refuses that too, the map is finished without the check, and the message says that a few places may be wrong.
+- If Gemini refuses a picture of the book's own map, that picture is left out and the scan goes on.
+
+**Fixed**
+- An unreadable answer from Gemini no longer ends the scan while other chapters are still waiting to be sent.
+- In Japanese, Chinese and Korean, messages that count something now show the right number instead of always 1.
+
 ## 2.8.2
 
 **Fixed**
