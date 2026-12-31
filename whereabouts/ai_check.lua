@@ -33,7 +33,8 @@ function ai_check.items(D)
                 out[#out + 1] = item
             end
             item.count = item.count + 1
-            if m.quote then item.quotes[#item.quotes + 1] = m.quote end
+            -- known: found in a chapter Gemini would not read, so it is not sent here either.
+            if m.quote and not m.known then item.quotes[#item.quotes + 1] = m.quote end
         end
     end
     table.sort(out, function(a, b)

@@ -192,7 +192,7 @@ return {
             local number = details.ch and matter.chapter_number(self:chapters():title(details.ch))
             local chapter = number and T(_("Chapter %1"), number) or details.ch and self:chapterName(details.ch)
             return join("\n\n", top, details.quote and "“" .. self:wholeSentence(details, at) .. "”",
-                join(" · ", count > 0 and T(N_("Mentioned once", "Mentioned %1 times", count), count),
+                join(" · ", count > 0 and (count == 1 and _("Mentioned once") or T(N_("Mentioned %1 time", "Mentioned %1 times", count), count)),
                     chapter and T(_("First in %1"), chapter)))
         end
 

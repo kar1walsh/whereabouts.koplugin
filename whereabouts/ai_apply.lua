@@ -882,7 +882,7 @@ function ai_apply.fill_in(D)
     local known, characters = {}, A.characters or {}
     for _, m in ipairs(D.mentions) do
         local p = D.places[m.key]
-        if p and m.norm and bookdata.layer(m) == "ai" and not (A.not_places or {})[m.key .. "|" .. m.norm] then
+        if p and m.norm and bookdata.layer(m) == "ai" and not m.known and not (A.not_places or {})[m.key .. "|" .. m.norm] then
             local norm = bare(m.norm)
             local k = known[norm]
             if not k then
@@ -1083,6 +1083,8 @@ end
 -- checked records wait in D.ai.partial.
 -- A chapter with several listed names and not one answer is not saved: it
 -- stays to be scanned, with what it had before.
+-- A part with passed set was refused by Gemini: the chapter is done without it, and
+-- D.ai.passed keeps where it was until the chapter is saved again (see known_names).
 -- Returns { places, unresolved, unsupported, unanswered (chapters) }, or nil and "chapters_changed"
 -- (the results belong to another chapter list) or "out_of_order".
 function ai_apply.receive(D, reply, ctx)
@@ -1229,10 +1231,16 @@ function ai_apply.receive(D, reply, ctx)
         end
         return listed >= ai_apply.MIN_LISTED
     end
+    A.passed = A.passed or {}
     for _, part in ipairs(ctx.parts) do
         local items = by_ch[part.ch].items
+        local passed = (part.part or 1) > 1 and A.partial[part.ch].passed or nil
+        if part.passed then
+            passed = passed or {}
+            passed[#passed + 1] = { from = part.off + 1, to = part.off + #part.text }
+        end
         -- A long chapter waits for its last part; one part without answers is enough.
-        local skip = unanswered(part) or ((part.part or 1) > 1 and A.partial[part.ch].unanswered) or false
+        local skip = not part.passed and unanswered(part) or ((part.part or 1) > 1 and A.partial[part.ch].unanswered) or false
         report(D, part, by_ch[part.ch], ctx.candidates)
         if (part.part or 1) > 1 then
             local all = {}
@@ -1243,18 +1251,92 @@ function ai_apply.receive(D, reply, ctx)
         end
         if (part.part or 1) > 1 and part.part == part.parts then items = earlier_uses(items) end
         if (part.part or 1) < (part.parts or 1) then
-            A.partial[part.ch] = { parts = part.parts, parts_done = part.part or 1, items = items, unanswered = skip or nil }
+            A.partial[part.ch] = { parts = part.parts, parts_done = part.part or 1, items = items, unanswered = skip or nil, passed = passed }
         elseif skip then
             summary.unanswered = summary.unanswered + 1
             A.partial[part.ch] = nil
         else
             save_chapter(D, part.ch, items, summary, ctx.ignored or {})
+            A.passed[part.ch] = passed
         end
     end
     local filled = join_in(D, ctx) + ai_apply.fill_in(D)
     to_county(D, ctx)
     summary.places, summary.unresolved = summary.places + filled, math.max(0, summary.unresolved - filled)
     return summary
+end
+
+-- Finds in what Gemini refused to read of chapter ch the names that other text
+-- established as a place, and adds each where it first is there. Nobody has judged how
+-- this text uses them, so a name is left alone that is an everyday word, a first name, a
+-- character's or part of a longer name, or that Gemini took for something else elsewhere
+-- in the chapter. mentions: the established ones. ctx: given, lookup and fold, as for
+-- receive. Returns how many.
+local ONE_AREA = 350 -- km: "England" pinned as England and as the United Kingdom
+function ai_apply.known_names(D, ch, text, mentions, ctx)
+    local A, common = ai_apply.layer(D), common_words()
+    ctx = { given = ctx.given or {}, common = common, lookup = ctx.lookup, fold = ctx.fold }
+    local keep, not_here = {}, {}
+    for _, m in ipairs(D.mentions) do
+        if not (m.known and m.ch == ch) then keep[#keep + 1] = m end
+    end
+    D.mentions = keep
+    local said = type(A.report) == "table" and (A.report[ch] or {}).rejected
+    for name in (type(said) == "string" and said or ""):gmatch("[^,]+") do not_here[norm_of(name, ctx.fold)] = true end
+    for _, u in ipairs((A.unresolved or {})[ch] or {}) do
+        if u.norm and not (u.why == "skipped" or u.why == "alone" or u.why == "passed") then not_here[u.norm] = true end
+    end
+    -- Every name is looked for, so that a longer one keeps a shorter one out of it.
+    local by_name, by_norm, list = {}, {}, {}
+    for _, m in ipairs(mentions) do
+        local norm, name = m.norm, m.text or ""
+        if norm and not m.known and D.places[m.key] then
+            local keys = by_norm[norm] or { n = 0, of = {} }
+            by_norm[norm], keys.n, keys.of[m.key] = keys, keys.n + 1, (keys.of[m.key] or 0) + 1
+            if #name > 2 and not by_name[name] then by_name[name], list[#list + 1] = norm, name end
+        end
+    end
+    -- One name, two places: the one it is at least three times in four or, when they are
+    -- as good as the same, the usual one.
+    local function usual(norm)
+        local keys, top = by_norm[norm], nil
+        if keys.usual ~= nil then return keys.usual end
+        for key, c in pairs(keys.of) do
+            if not top or c > keys.of[top] or c == keys.of[top] and key < top then top = key end
+        end
+        local p, near = D.places[top], true
+        for key in pairs(keys.of) do
+            local q = D.places[key]
+            near = near and (key == top or p.lat ~= nil and q.lat ~= nil and geo.distance_km(p.lat, p.lon, q.lat, q.lon) <= ONE_AREA)
+        end
+        keys.usual = (near or keys.of[top] >= 0.75 * keys.n) and top or false
+        return keys.usual
+    end
+    local function a_place(norm, from, to)
+        if common[norm] or ctx.given[norm] or not_here[norm] or ((A.characters or {})[norm] or 0) >= bookdata.MIN_SIGNS then return false end
+        local key = usual(norm)
+        return key and by_itself(text:sub(math.max(1, from - 12), to + 3), text:sub(from, to))
+            and not people.doubt(text, from, to, ctx, D.places[key]) and key
+    end
+    local n = 0
+    for _, r in ipairs((A.passed or {})[ch] or {}) do
+        local found = {}
+        for _, hit in ipairs(names_in.find(text:sub(r.from, r.to), list)) do
+            local norm, from, to = by_name[hit.name], r.from - 1 + hit.from, r.from - 1 + hit.to
+            local key = a_place(norm, from, to)
+            if key and found[norm] then found[norm].times = found[norm].times + 1
+            elseif key then
+                local quote, stop = passage(text, from, to)
+                found[norm] = { key = key, text = hit.name, norm = norm, ch = ch, off = to, source = "ai",
+                    quote = quote, quote_off = stop, times = 1, known = true }
+            end
+        end
+        for _, m in pairs(found) do
+            bookdata.add_mention(D, m)
+            n = n + 1
+        end
+    end
+    return n
 end
 
 -- What is established so far, for the next prompt: setting, period

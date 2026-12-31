@@ -40,7 +40,9 @@ function M.install(Whereabouts)
         if not known then return 0 end
         local A = D.ai or {}
         if bookdata.list_changed(D, "ai", n) then return 0 end
-        if (A.done or {})[pos.ch] and not (A.redo or {})[pos.ch] then return 100 end
+        if (A.done or {})[pos.ch] and not (A.redo or {})[pos.ch] then
+            return math.floor(100 * (1 - bookdata.refused_share(D, pos.ch)))
+        end
         local part = (A.partial or {})[pos.ch]
         if not part or not part.parts or part.parts == 0 then return 0 end
         return math.floor(100 * (part.parts_done or 0) / part.parts)

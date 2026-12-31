@@ -118,7 +118,7 @@ return {
             end
             local menu
             menu = Menu:new{
-                title = T(N_("%1: 1 Mention", "%1: %2 Mentions", #rows), name, #rows),
+                title = T(N_("%1: %2 Mention", "%1: %2 Mentions", #rows), name, #rows),
                 item_table = items,
                 items_per_page = 6,
                 items_max_lines = 4,

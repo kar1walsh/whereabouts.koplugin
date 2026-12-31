@@ -96,7 +96,7 @@ return {
             if #maps == 0 then
                 lines[1] = _("None chosen: the world map is used.")
             else
-                lines[1] = T(N_("1 map:", "%1 maps:", #maps), #maps)
+                lines[1] = T(N_("%1 map:", "%1 maps:", #maps), #maps)
                 for i, m in ipairs(maps) do
                     local title = self:mapTitle(m, i)
                     lines[#lines + 1] = "• " .. (bookmap.first(D) == m.id and T(_("%1 (default)"), title) or title)
@@ -646,6 +646,13 @@ return {
         end
 
         function Whereabouts:aiMapRead(run, result)
+            if result.refused then
+                -- Refused again next time, too: the map is left out, as a damaged one is.
+                local m = bookdata.map(run.D, run.todo[#run.done + 1])
+                if m then m.read, run.unreadable, self.book_dirty = true, run.unreadable + 1, true end
+                table.remove(run.todo, #run.done + 1)
+                return self:aiLater(run, 0.1, "aiMapLabels")
+            end
             local labels = not result.partial and maplabels.parse(result.text)
             if not labels then
                 return self:aiStop(run, _("Gemini's reading of the map could not be used."), true)
@@ -684,7 +691,7 @@ return {
                 lines[#lines + 1] = T(_("%1 of %2 places are pinned on the book's %3 maps."), pinned, total, #run.done)
             end
             if run.unreadable > 0 then
-                lines[#lines + 1] = T(N_("1 of the book's maps could not be read.", "%1 of the book's maps could not be read.", run.unreadable), run.unreadable)
+                lines[#lines + 1] = T(N_("%1 of the book's maps could not be read.", "%1 of the book's maps could not be read.", run.unreadable), run.unreadable)
             end
             self:refreshView(true)
             if not lines[1] then return info(_("No maps left to read.")) end

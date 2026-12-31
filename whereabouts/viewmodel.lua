@@ -117,13 +117,21 @@ end
 -- The mentions the reader may see on the map, in text order: what Gemini
 -- confirmed and the names the reader chose. which = "offline": everything but
 -- Gemini's results instead (what an offline scan counts). With at.offline also the
--- matches of Scan Offline, where Gemini has not scanned the chapter and the
--- reader has not decided about the name: for showing, never as evidence.
+-- matches of Scan Offline, where Gemini has not read the text and the reader has
+-- not decided about the name: for showing, never as evidence.
 -- With at.on_map not the places the reader hid from the map.
 function viewmodel.visible(D, at, which)
     local out, refused = {}, D.ai and D.ai.not_places -- what the final check took out
     local offline = at.offline and D.scan.offline and not bookdata.list_changed(D, "offline", at.chapters)
     local by_ai = not bookdata.list_changed(D, "ai", at.chapters) and D.ai and D.ai.done or {}
+    -- In text Gemini refused, a name known from the rest of the book stands for itself.
+    local known = {}
+    for _, m in ipairs(offline and D.mentions or {}) do
+        if m.known then known[m.ch .. "|" .. m.norm] = true end
+    end
+    local function read(m)
+        return by_ai[m.ch] and (known[m.ch .. "|" .. tostring(m.norm)] or not bookdata.refused(D, m.ch, m.off))
+    end
     for _, m in ipairs(bookdata.visible(D, at.pos, at.guard)) do
         local ai = bookdata.layer(m) == "ai"
         local chosen = m.norm ~= nil and bookdata.choice(D, m.norm) == m.key
@@ -133,7 +141,7 @@ function viewmodel.visible(D, at, which)
         local wanted
         if which == "offline" then wanted = bookdata.layer(m) ~= "ai"
         else
-            wanted = ai or chosen or (offline and m.source == "scan" and not by_ai[m.ch]
+            wanted = ai or chosen or (offline and m.source == "scan" and not read(m)
                 and not bookdata.is_removed(D, m.norm) and bookdata.choice(D, m.norm) == nil)
         end
         if wanted and at.on_map and bookdata.is_hidden(D, m.key) then wanted = false end

@@ -168,16 +168,16 @@ end
 local function report(run)
     local n = run.n
     if run.failed then return say(nil, _("Whereabouts hit an error. Details are in crash.log.")) end
-    local came = n.came and T(N_("1 map came in.", "%1 maps came in.", n.came), n.came)
-    local sent = n.sent and T(N_("1 map was sent.", "%1 maps were sent.", n.sent), n.sent)
+    local came = n.came and T(N_("%1 map came in.", "%1 maps came in.", n.came), n.came)
+    local sent = n.sent and T(N_("%1 map was sent.", "%1 maps were sent.", n.sent), n.sent)
     local out = {}
     if run.lost then out[1] = inner.NO_ANSWER
     elseif not (came or sent or n.choose or n.newer or n.large or n.bad) then return say(_("All your books are up to date."))
     else out[1] = _("Your books are synced.") end
     out[#out + 1] = came
     out[#out + 1] = sent
-    if n.bad then out[#out + 1] = T(N_("1 book couldn't be synced.", "%1 books couldn't be synced.", n.bad), n.bad) end
-    if n.large then out[#out + 1] = T(N_("1 map is too large to sync.", "%1 maps are too large to sync.", n.large), n.large) end
+    if n.bad then out[#out + 1] = T(N_("%1 book couldn't be synced.", "%1 books couldn't be synced.", n.bad), n.bad) end
+    if n.large then out[#out + 1] = T(N_("%1 map is too large to sync.", "%1 maps are too large to sync.", n.large), n.large) end
     if n.newer then out[#out + 1] = _("Some maps come from a newer Whereabouts. Update it on this device to get them.") end
     if n.choose then
         local names, books = {}, worker:collectedBooks()

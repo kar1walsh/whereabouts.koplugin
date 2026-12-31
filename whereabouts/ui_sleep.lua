@@ -228,7 +228,7 @@ function M.install(Whereabouts)
             if quotes and b.quote then from = b break end
         end
         local more, title = #pin.books - 1, from.title or "?"
-        if more > 0 then title = T(N_("%2 and 1 more book", "%2 and %1 more books", more), more, title) end
+        if more > 0 then title = T(N_("%2 and %1 more book", "%2 and %1 more books", more), more, title) end
         return { name, quotes and from.quote or false, title }
     end
 

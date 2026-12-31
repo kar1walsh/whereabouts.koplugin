@@ -55,7 +55,7 @@ local function well_formed(t, newer)
         if type(to) ~= "table" then return false end
     end
     if not tables(t.scan or {}, { "done", "lengths", "people", "region" }) then return false end
-    if not tables(t.ai or {}, { "done", "redo", "partial", "unresolved", "context", "lengths", "not_places" }) then return false end
+    if not tables(t.ai or {}, { "done", "redo", "partial", "unresolved", "context", "lengths", "not_places", "passed" }) then return false end
     for key, p in pairs(t.places or {}) do
         -- A place of a fictional world has no position until it is found on the book's map.
         local placed = type(p) == "table" and (type(p.lat) == "number" and type(p.lon) == "number"
@@ -454,6 +454,23 @@ function bookdata.ai_done(D, n_chapters)
         if not (A.redo or {})[ch] then n = n + 1 end
     end
     return n
+end
+
+-- What Gemini refused to read in chapter ch: D.ai.passed[ch] is a list of { from, to },
+-- in bytes of its text. With off: whether that byte is in it.
+function bookdata.refused(D, ch, off)
+    for _, r in ipairs((D.ai and D.ai.passed or {})[ch] or {}) do
+        if not off or off >= r.from and off <= r.to then return true end
+    end
+    return false
+end
+
+-- How much of chapter ch that is, from 0 to 1.
+function bookdata.refused_share(D, ch)
+    if not bookdata.refused(D, ch) then return 0 end
+    local n, all = 0, (D.ai.lengths or {})[ch]
+    for _, r in ipairs(D.ai.passed[ch]) do n = n + r.to - r.from + 1 end
+    return all and all > n and n / all or 1
 end
 
 -- True when there is any work of an AI scan to lose, finished or not.

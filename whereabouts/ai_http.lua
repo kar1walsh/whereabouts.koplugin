@@ -187,6 +187,8 @@ local function extract_text(response)
     return trim(table.concat(pieces)), finish_reason, finish_message
 end
 
+local REFUSALS = { SAFETY = true, PROHIBITED_CONTENT = true, BLOCKLIST = true, RECITATION = true, SPII = true }
+
 local function text_result(response)
     local text, finish_reason, finish_message = extract_text(response)
     if text == "" then
@@ -200,7 +202,9 @@ local function text_result(response)
         end
         return { ok = false, detail = tostring(reason), error = "Gemini's answer was empty." }
     end
-    return { ok = true, text = text, partial = (finish_reason ~= nil and finish_reason ~= "STOP") }
+    -- refused: it stopped half way for what the text says, and would do so again.
+    return { ok = true, text = text, partial = (finish_reason ~= nil and finish_reason ~= "STOP"),
+        refused = REFUSALS[finish_reason or ""] }
 end
 
 -- The same for a key check, which has no text to report on.

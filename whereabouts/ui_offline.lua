@@ -173,12 +173,12 @@ function M.install(Whereabouts)
             only = pos.ch
             lines[1] = T(_("Scan %1 offline?"), self:chapterName(only))
         elseif done >= n then lines[1], fresh = _("Scan the whole book offline again?"), true
-        elseif done > 0 then lines[1] = T(N_("Scan the last chapter left offline?", "Scan the %1 chapters left offline?", n - done), n - done)
+        elseif done > 0 then lines[1] = T(N_("Scan the %1 chapter left offline?", "Scan the %1 chapters left offline?", n - done), n - done)
         else lines[1] = _("Scan the whole book offline?") end
         lines[2] = _("This looks for names from the map's own place list. It needs no internet and no Gemini key. It misses places that are not on the list, and can mix up places, or people, with the same name.")
         if only then
             local A = D.ai or {}
-            if (A.done or {})[only] and not bookdata.list_changed(D, "ai", n) then
+            if (A.done or {})[only] and not bookdata.refused(D, only) and not bookdata.list_changed(D, "ai", n) then
                 lines[3] = _("Gemini has scanned this chapter already: the map keeps showing Gemini's places.")
             end
         elseif bookdata.ai_done(D, n) > 0 then
@@ -248,13 +248,13 @@ function M.install(Whereabouts)
             if m.source == "scan" and (not run.only or m.ch == run.only) then mentions[#mentions + 1] = m end
         end
         local n = #viewmodel.pins(run.D, mentions)
-        local text = T(N_("Offline scan finished: 1 place matched.", "Offline scan finished: %1 places matched.", n), n)
+        local text = T(N_("Offline scan finished: %1 place matched.", "Offline scan finished: %1 places matched.", n), n)
         if n > 0 then
             text = text .. " " .. _("These are matches with the map's place list, not checked by Gemini, so some may be wrong.")
             if at.guard then text = text .. " " .. _("They appear on the map as you read.") end
         end
         if run.unread then
-            text = text .. "\n\n" .. T(N_("1 chapter could not be read.", "%1 chapters could not be read.", run.unread), run.unread)
+            text = text .. "\n\n" .. T(N_("%1 chapter could not be read.", "%1 chapters could not be read.", run.unread), run.unread)
         end
         self:refreshView()
         self:scanDone(text)

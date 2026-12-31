@@ -270,7 +270,7 @@ local function describe(D)
     local by = done == 0 and _("Unpinned")
         or all and done < all and T(_("Pinned, %1 of %2 chapters"), done, all) or _("Pinned")
     local n = #viewmodel.book_map(D, { guard = false, offline = true, on_map = true })
-    return by .. ", " .. T(N_("1 place", "%1 places", n), n)
+    return by .. ", " .. T(N_("%1 place", "%1 places", n), n)
 end
 
 -- For ui_syncall.lua.

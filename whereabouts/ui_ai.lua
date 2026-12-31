@@ -44,6 +44,10 @@ local BUSY_TRIES, BUSY_WAIT = 3, { 15, 30, 60 }
 -- After a sleep: how often it looks for Wi-Fi, 3 seconds apart, and how many sleeps in a
 -- row may cost a request.
 local WAKE_TRIES, MAX_SLEPT = 20, 3
+local MAX_NAMED = 3 -- chapters named in a message
+local REFUSED_TRIES = 2 -- for what Gemini refuses: it is not always of the same mind
+local MAX_REFUSED = 4 -- chapters refused in a row: then it is not about one of them
+local MAX_EXTRA = 20 -- requests a scan adds for that without asking
 -- Pages that show how much text a page of this book holds.
 local ENOUGH_PAGES = 8
 
@@ -234,7 +238,7 @@ return {
                     or _("Gemini still has to pin the places found on the book's maps.")
                 local sends = (unchecked and 1 or 0) + #unpinned
                 UIManager:show(ConfirmBox:new{
-                    text = _("Finish the scan?") .. "\n\n" .. left .. "\n\n" .. T(N_("1 request.", "%1 requests.", sends), sends),
+                    text = _("Finish the scan?") .. "\n\n" .. left .. "\n\n" .. T(N_("%1 request.", "%1 requests.", sends), sends),
                     ok_text = _("Finish"),
                     ok_callback = function()
                         UIManager:nextTick(function()
@@ -252,7 +256,7 @@ return {
             elseif again then
                 lines[1] = _("Scan the whole book again? Places you chose, added or removed are kept.")
             elseif #todo < n then
-                lines[1] = T(N_("Scan the last chapter left?", "Scan the %1 chapters left?", #todo), #todo)
+                lines[1] = T(N_("Scan the %1 chapter left?", "Scan the %1 chapters left?", #todo), #todo)
             else
                 lines[1] = _("Scan the whole book?")
             end
@@ -455,14 +459,13 @@ return {
         -- then waits in run.held), one chapter per turn.
         function Whereabouts:aiFill(run)
             if run.phase ~= "reading" then self:scanPhase(run, "reading") end
-            if run.queue[1] then return self:aiFind(run, { table.remove(run.queue, 1) }) end
+            if run.queue[1] then return self:aiFind(run, table.remove(run.queue, 1)) end
             local held = run.held
             if not held then
                 local ch = run.todo[run.next]
                 if not ch then
                     if run.parts[1] then return self:aiSendParts(run) end
-                    if run.scope == "book" then return self:aiCheckPlaces(run) end
-                    return self:aiFinished(run)
+                    return self:aiKnown(run)
                 end
                 if self:selectingText() then return self:aiLater(run, 1, "aiFill") end
                 local C = self:chapters()
@@ -491,8 +494,8 @@ return {
                 -- A long chapter stopped half way carries on where it was.
                 local from = waiting and waiting.parts == #pieces and waiting.parts_done or 0
                 for i = from + 1, #pieces do
-                    run.queue[#run.queue + 1] = { ch = held.ch, off = pieces[i].off, text = pieces[i].text,
-                        part = i, parts = #pieces }
+                    run.queue[#run.queue + 1] = { { ch = held.ch, off = pieces[i].off, text = pieces[i].text,
+                        part = i, parts = #pieces } }
                 end
             elseif not run.parts[1] or ai_chunks.joins(run.parts[#run.parts].ch, run.size, held.ch, size) then
                 run.parts[#run.parts + 1], run.held = held, nil
@@ -578,6 +581,7 @@ return {
             local rest = {}
             for i = run.next, #run.todo do rest[#rest + 1] = run.todo[i] end
             local more = 1 + #run.queue + (run.held and 1 or 0) + self:aiEstimate(run.D, rest).high
+                + (run.extra and MAX_EXTRA or 0) -- more may be refused
             UIManager:show(ConfirmBox:new{
                 text = T(_("The scan has used its %1 requests and is not finished. Send up to %2 more?"),
                     run.sent, more + (run.scope == "book" and 1 or 0)),
@@ -625,8 +629,9 @@ return {
             end
             rest(run)
             if not result.ok then
-                if not (result.refused and method == "aiReply" and run.scope == "book") then
-                    return self:aiStop(run, result.error, true, result.google)
+                if not result.refused or method == "aiReply" and run.scope ~= "book" then
+                    local whole = result.refused and run.scope == "chapter" and _("Gemini would not read this chapter.")
+                    return self:aiStop(run, whole or result.error, true, result.google)
                 end
             end
             run.busy = nil
@@ -654,14 +659,86 @@ return {
             run.again()
         end
 
-        function Whereabouts:aiReply(run, result, parts, ready)
-            if result.refused then
-                -- Asking again would not help, and the rest of the book need not wait.
-                run.queue = {} -- the other parts of a long chapter
-                run.unanswered = (run.unanswered or 0) + #parts
-                run.refusal = result.google and result.error or run.refusal
+        -- The other parts of these chapters are not sent.
+        local function drop_rest(run, parts)
+            local chs, keep = {}, {}
+            for _i, p in ipairs(parts) do chs[p.ch] = true end
+            for _i, group in ipairs(run.queue) do
+                if not chs[group[1].ch] then keep[#keep + 1] = group end
+            end
+            run.queue = keep
+        end
+
+        -- Gemini would not read these parts. The book need not wait for them, nor stay
+        -- incomplete for ever: what it refuses twice is passed over. The reader can still
+        -- ask for the chapter by itself.
+        function Whereabouts:aiRefused(run, parts)
+            run.bad = 0
+            local texts, empty = {}, {}
+            for _i, p in ipairs(parts) do
+                p.refused = (p.refused or 0) + 1
+                table.insert(blank(p.text) and empty or texts, p)
+            end
+            -- Sent again, before the rest; past MAX_EXTRA the reader is asked first.
+            local function again(group)
+                table.insert(run.queue, 1, group)
+                if (run.extra or 0) < MAX_EXTRA then run.extra, run.max = (run.extra or 0) + 1, run.max + 1 end
+            end
+            local p = texts[1]
+            if #texts > 1 or p.refused < REFUSED_TRIES then
+                -- Only one of them may be the cause: in halves, until that one is alone.
+                local first, second = {}, {}
+                for i, t in ipairs(texts) do table.insert(i <= math.ceil(#texts / 2) and first or second, t) end
+                if second[1] then again(second) end
+                again(first)
+                if empty[1] then table.insert(run.queue, 1, empty) end -- nothing to ask about
                 return self:aiLater(run, PAUSE, "aiFill")
             end
+            if empty[1] then table.insert(run.queue, 1, empty) end
+            run.streak = run.streak or { n = 0 }
+            if not run.streak[p.ch] then run.streak[p.ch], run.streak.n = true, run.streak.n + 1 end
+            if run.streak.n >= MAX_REFUSED then
+                return self:aiStop(run, T(_("Gemini refused %1 chapters in a row, so the scan stopped."), MAX_REFUSED), true)
+            end
+            local A = ai_apply.layer(run.D)
+            if A.done[p.ch] then
+                -- What an earlier scan has of it stands.
+                A.redo[p.ch], A.partial[p.ch], run.saved[p.ch] = nil, nil, true
+                self.book_dirty = true
+                drop_rest(run, texts)
+                return self:aiLater(run, PAUSE, "aiFill")
+            end
+            p.passed = true
+            self:aiApply(run, texts, {}, { book = {}, records = {} })
+        end
+
+        -- What Gemini would not read gets the places the rest of the book has
+        -- established, one chapter a turn. Then on to the final check.
+        function Whereabouts:aiKnown(run, chs)
+            if self:selectingText() then return self:aiLater(run, 1, "aiKnown", chs) end
+            if not chs then
+                chs = {}
+                for ch in pairs(ai_apply.layer(run.D).passed or {}) do chs[#chs + 1] = ch end
+                table.sort(chs)
+            end
+            local ch = table.remove(chs)
+            if not ch then
+                if run.scope == "book" then return self:aiCheckPlaces(run) end
+                return self:aiFinished(run)
+            end
+            local C = self:chapters()
+            local text = C:chapter_text(ch)
+            if text then
+                ai_apply.known_names(run.D, ch, text, viewmodel.visible(run.D,
+                    { pos = { ch = 0, off = 0 }, guard = false, chapters = C:count() }), {
+                    lookup = function(n) return self.gaz:lookup(n) end, fold = self.pack.fold.fold, given = self.given_names })
+                self.book_dirty = true
+            end
+            self:aiLater(run, PAUSE, "aiKnown", chs)
+        end
+
+        function Whereabouts:aiReply(run, result, parts, ready)
+            if not result.ok then return self:aiRefused(run, parts) end
             local chapters = {}
             for _i, p in ipairs(parts) do chapters[p.ch] = true end
             local reply, err, cut = ai_parse.parse(result.text, { options = ready.options, chapters = chapters }, result.partial)
@@ -673,12 +750,14 @@ return {
             end
             if reply and reply.finished and not next(reply.finished) then reply, cut = nil, true end
             if reply and (not reply.finished or #parts == 1) then
-                run.bad = 0
+                run.bad, run.streak = 0, nil
             elseif run.scope ~= "book" then
                 return self:aiStop(run, cut == false and _(err) or CUT_OFF, true)
+            elseif result.refused then -- it broke off there
+                return self:aiRefused(run, parts)
             else
                 -- The other parts of a long chapter are no use without this one.
-                run.queue = {}
+                drop_rest(run, parts)
                 -- The rest of the book need not wait: the chapters it finished
                 -- are used, and the others stay to be scanned. Nothing is sent
                 -- again. A reply with nothing in it ends the scan when it is the
@@ -688,7 +767,7 @@ return {
                     if reply and reply.finished[p.ch] then usable[#usable + 1] = p end
                 end
                 run.bad = reply and 0 or (run.bad or 0) + 1
-                local more = run.held or run.todo[run.next]
+                local more = run.queue[1] or run.held or run.todo[run.next]
                 if run.bad >= 2 or (run.bad == 1 and not more) then return self:aiStop(run, cut and CUT_OFF or _(err), true) end
                 run.unanswered = (run.unanswered or 0) + #parts - #usable
                 if not reply then return self:aiLater(run, PAUSE, "aiFill") end
@@ -742,6 +821,10 @@ return {
             if not items[1] then return self:aiFinished(run) end
             run.checking = true
             local args = self:aiBook(run)
+            -- Refused with the passages: the names and pins alone.
+            if run.bare then
+                for _i, item in ipairs(items) do item.quotes = {} end
+            end
             args.items = items
             local job, err = run.client:start(self:geminiKey(), self:checkModel(), ai_check.prompt(args), "low")
             if not job then return self:aiStop(run, err, true) end
@@ -750,6 +833,17 @@ return {
         end
 
         function Whereabouts:aiChecked(run, result, items)
+            if result.refused then
+                if not run.bare then
+                    run.bare = true
+                    return self:aiLater(run, PAUSE, "aiCheckPlaces")
+                end
+                -- The places stand as the chapters gave them, and what an earlier check took off stays off.
+                run.check_refused = true
+                ai_apply.layer(run.D).checked = ai_check.VERSION
+                self.book_dirty = true
+                return self:aiFinished(run)
+            end
             local refused, capitals, wrong
             if not result.partial then refused, capitals, wrong = ai_check.parse(result.text, items) end
             if not refused then
@@ -833,6 +927,23 @@ return {
             end
         end
 
+        -- The chapters Gemini would not read, also in earlier scans, and what to do about them.
+        function Whereabouts:notRead(D)
+            local chs, names = {}, {}
+            for ch in pairs(ai_apply.layer(D).passed or {}) do chs[#chs + 1] = ch end
+            if not chs[1] then return "" end
+            table.sort(chs)
+            for i = 1, math.min(#chs, MAX_NAMED) do names[i] = self:chapterName(chs[i]) end
+            local list, more, text = table.concat(names, ", "), #chs - #names, nil
+            if more > 0 then list = T(_("%1 and %2 more"), list, more) end
+            if #chs > 1 then text = T(_("Gemini would not read %1 chapters in full: %2."), #chs, list)
+            elseif bookdata.refused_share(D, chs[1]) < 1 then text = T(_("Gemini would not read all of %1."), list)
+            else text = T(_("Gemini would not read %1."), list) end
+            return "\n\n" .. text .. " " .. _("Only places known from the rest of the book are shown there.") .. " "
+                .. (#chs > 1 and _("To try one again, open it and choose Scan Chapter.")
+                    or _("To try again, open that chapter and choose Scan Chapter."))
+        end
+
         function Whereabouts:aiFinished(run)
             -- Finding the reading position would clear a selection too.
             if self:selectingText() then return self:aiLater(run, 1, "aiFinished") end
@@ -852,14 +963,19 @@ return {
             -- Said at the very end: pinning the places adds to what is done.
             local function report()
                 if missed == 0 then
-                    local text = T(N_("Scan finished: 1 place.", "Scan finished: %1 places.", n), n)
-                    return at.guard and n > 0 and text .. " " .. _("They appear on the map as you read.") or text
+                    local text = T(N_("Scan finished: %1 place.", "Scan finished: %1 places.", n), n)
+                    if at.guard and n > 0 then text = text .. " " .. _("They appear on the map as you read.") end
+                    if run.scope == "book" then text = text .. self:notRead(run.D) end
+                    if run.check_refused then
+                        text = text .. "\n\n" .. _("Gemini would not do its final check, so a few places may be wrong.")
+                    end
+                    return text
                 end
                 local text = self:notComplete(run) .. "\n\n" .. (run.scope == "book"
-                    and T(N_("1 chapter could not be scanned.", "%1 chapters could not be scanned.", missed), missed)
+                    and T(N_("%1 chapter could not be scanned.", "%1 chapters could not be scanned.", missed), missed)
                     or _("Gemini gave no answer for this chapter."))
-                if n > 0 then text = text .. " " .. T(N_("1 place found so far.", "%1 places found so far.", n), n) end
-                return run.refusal and text .. "\n\n" .. self:withoutKey(run.refusal) or text
+                if n > 0 then text = text .. " " .. T(N_("%1 place found so far.", "%1 places found so far.", n), n) end
+                return text
             end
             self:refreshView()
             local again = missed > 0 and self:scanAgain(run) or nil

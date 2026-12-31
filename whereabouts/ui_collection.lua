@@ -228,7 +228,7 @@ function M.install(Whereabouts)
     end
 
     function Whereabouts:atlasSize(places, books)
-        return T(_("%1 from %2"), T(N_("1 place", "%1 places", places), places), T(N_("1 book", "%1 books", books), books))
+        return T(_("%1 from %2"), T(N_("%1 place", "%1 places", places), places), T(N_("%1 book", "%1 books", books), books))
     end
 
     -- The world map with the places of all the reader's books.
@@ -284,7 +284,7 @@ function M.install(Whereabouts)
         for i, b in ipairs(pin.books) do lines[i] = T(_("%1: %2"), b.title or "?", b.n) end
         local country = pin.symbol ~= "country" and pin.place.country_name
         UIManager:show(InfoMessage:new{ text = pin.label .. (country and country ~= "" and ", " .. country or "") .. "\n"
-            .. T(N_("Mentioned once", "Mentioned %1 times", pin.count), pin.count) .. "\n\n" .. table.concat(lines, "\n") })
+            .. (pin.count == 1 and _("Mentioned once") or T(N_("Mentioned %1 time", "Mentioned %1 times", pin.count), pin.count)) .. "\n\n" .. table.concat(lines, "\n") })
     end
 
     -- The same places as a list, over the map: all, or one kind of them. A tap goes to the
@@ -318,7 +318,7 @@ function M.install(Whereabouts)
                     end }
             end
             return { rows = rows, by_kind = by_kind, scopes = scopes, page = 1,
-                title = T(N_("My Atlas: 1 Place", "My Atlas: %1 Places", n), n) }
+                title = T(N_("My Atlas: %1 Place", "My Atlas: %1 Places", n), n) }
         end
         local first = fields(true)
         list = require("whereabouts/placelist"):new{
@@ -330,7 +330,7 @@ function M.install(Whereabouts)
             no_story = true,
             heading = function(group) return HEADINGS[group] end,
             where = function(pin)
-                local n = T(N_("1 book", "%1 books", #pin.books), #pin.books)
+                local n = T(N_("%1 book", "%1 books", #pin.books), #pin.books)
                 local country = pin.symbol ~= "country" and pin.place.country_name
                 return country and country ~= "" and country .. " · " .. n or n
             end,

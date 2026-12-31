@@ -125,7 +125,7 @@ function M.install(Whereabouts)
         bb:paintRect(0, y, w, edge, Blitbuffer.COLOR_BLACK)
         bb:paintRect(0, y + map_h - edge, w, edge, Blitbuffer.COLOR_BLACK)
         y = y + map_h + math.floor(pad / 2)
-        y = y + line(T(N_("1 Place", "%1 Places", #places), #places), "cfont", 18, pad, y, inner, "center", true)
+        y = y + line(T(N_("%1 Place", "%1 Places", #places), #places), "cfont", 18, pad, y, inner, "center", true)
         y = y + Screen:scaleBySize(4)
 
         local column = math.floor((inner - 2 * pad) / 2)
