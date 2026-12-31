@@ -133,6 +133,10 @@ local function connection_error(exit_code, stderr_text, sent)
     return text, "exit code " .. tostring(exit_code) .. " " .. stderr_text
 end
 
+-- Google's own words for a key it refuses speak of access tokens and login cookies.
+local REFUSED_KEY = "Google refused this Gemini API key. A new key can take a minute to work. "
+    .. "If it still fails, enter the whole key again under Settings \226\134\146 Gemini API Key, or make another in Google AI Studio."
+
 -- A failed request: Google's own message when it gave one (google = true), with
 -- where to put it right, else a short one of ours. detail goes to the log.
 local function api_error(body, code, key)
@@ -140,7 +144,9 @@ local function api_error(body, code, key)
     local out = { ok = false, http_status = code, google = said ~= nil or nil }
     if said then
         out.detail = "HTTP " .. tostring(code) .. " " .. tostring(status or "") .. ": " .. said
-        if code == 401 or code == 403 or (code == 400 and said:lower():find("api key", 1, true)) then
+        if code == 401 then
+            said = said .. "\n\n" .. REFUSED_KEY
+        elseif code == 403 or (code == 400 and said:lower():find("api key", 1, true)) then
             said = said .. "\n\nThe key is under Settings \226\134\146 Gemini API Key."
         elseif code == 404 then
             said = said .. "\n\nLook for a newer version of Whereabouts."
@@ -151,7 +157,9 @@ local function api_error(body, code, key)
     out.detail = "HTTP " .. tostring(code) .. ", no message, " .. #(body or "") .. " bytes"
     if code == 429 then
         out.error = "This key has reached Google's limit for now. Wait a few minutes, or until tomorrow if it is the daily limit."
-    elseif code == 401 or code == 403 then
+    elseif code == 401 then
+        out.error = REFUSED_KEY
+    elseif code == 403 then
         out.error = "Google did not accept this Gemini API key (HTTP " .. code .. ")."
     elseif code == 404 then
         out.error = "Google does not know this Gemini model (HTTP 404). Look for a newer version of Whereabouts."
@@ -219,7 +227,7 @@ local function check_result(code, body, exit_code, stderr_text, key)
     if out.google then return out end
     if code == 200 then
         out.error = UNREADABLE .. " Check whether the Wi-Fi asks you to sign in." .. NO_TEXT_SENT
-    elseif code == 400 or code == 401 or code == 403 then
+    elseif code == 400 or code == 403 then
         out.error = "Google didn't accept the API key. Enter it again in Settings \226\134\146 Gemini API Key."
     end
     return out

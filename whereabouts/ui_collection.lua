@@ -244,7 +244,7 @@ function M.install(Whereabouts)
                     and _("There is nothing to show with what you chose in Settings > Atlas Settings.")
                     or next(self:collectedBooks()) and not next(self:atlasBooks())
                     and _("None of the books in your atlas is on this device.")
-                    or _("Your atlas is empty. The cities, towns and countries of your scanned books come here as you read them."),
+                    or _("Your atlas is empty. The cities, towns and countries that Gemini finds in your books come here as you read them. Places found by Scan Offline do not."),
             })
             return
         end
