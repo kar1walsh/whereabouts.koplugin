@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.8.6
+
+**Fixed**
+- Gemini sometimes names a place but leaves out the sentence it comes from. Most of those places were dropped, and a long chapter could lose many at once. If Gemini says which place it means, Whereabouts now finds the sentence in the book itself and runs its usual checks on it.
+
 ## 2.8.5
 
 **New**
