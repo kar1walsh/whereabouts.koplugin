@@ -582,6 +582,27 @@ local function check(rec, part, ctx)
     return item
 end
 
+-- A place Gemini gave without the passage that proves it, though it says which place
+-- it is: the first passage of the text that names it takes the same checks. Not for a
+-- name this book has already, or that the same reply rejects or gives for another place.
+local function unquoted(rec, part, to, ctx, others)
+    if rec.quote or rec.verdict ~= "accept" or not (rec.pick or rec.lat) then return nil end
+    local norm = norm_of(rec.name, ctx.fold)
+    if norm == "" or ctx.settled.all[norm] or to.rejected_norms[norm] then return nil end
+    for _, item in ipairs(to.items) do if item.norm == norm then return nil end end
+    for _, e in ipairs(others) do
+        local o = e.rec
+        if o ~= rec and o.ch == rec.ch and not o.quote and o.verdict == "accept" and norm_of(o.name, ctx.fold) == norm
+            and (o.pick ~= rec.pick or o.lat and rec.lat and geo.distance_km(o.lat, o.lon, rec.lat, rec.lon) > NEAR.town) then return nil end
+    end
+    local quote = named_at(rec, part, ctx)
+    if not quote then return nil end
+    rec.quote = quote
+    local item = check(rec, part, ctx)
+    rec.quote = nil
+    return item
+end
+
 -- An approximate place: the one already made for this name or under the same
 -- modern name ("the Walls" and "Adobe Walls"), or a new one.
 -- A new key for a place of Gemini's: never that of a place still kept.
@@ -1162,6 +1183,7 @@ function ai_apply.receive(D, reply, ctx)
         local to = by_ch[rec.ch]
         local norm = norm_of(rec.name, ctx.fold)
         local item = (not otherworld[norm] or ctx.real_towns[norm]) and known_place(rec, to.part, to, ctx)
+            or unquoted(rec, to.part, to, ctx, no_quote)
         if item then
             to.items[#to.items + 1] = item
         else
